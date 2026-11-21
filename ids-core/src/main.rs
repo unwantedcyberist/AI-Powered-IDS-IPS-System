@@ -44,14 +44,12 @@ fn main() {
             println!("================================");
             println!();
             println!("Kullanim:");
-            println!("  ids_core --list              Ag arayuzlerini listele");
-            println!("  ids_core --interface <no>     Belirtilen arayuzde dinle");
-            println!("  ids_core --test               Sahte paketlerle test et");
+            println!("  cargo run -- --list              Ag arayuzlerini listele");
+            println!("  cargo run -- -i <arayuz_no>      Belirtilen arayuzde dinle");
+            println!("  cargo run -- --test              Sahte paketlerle test et");
             println!();
-            println!("Ornekler:");
-            println!("  ids_core --list");
-            println!("  ids_core -i 0");
-            println!("  ids_core --test");
+            println!("Veya doğrudan exe ile:");
+            println!("  .\\target\\debug\\ids_core.exe -i 3");
             println!();
         }
     }
