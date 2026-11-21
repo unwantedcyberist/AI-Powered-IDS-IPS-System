@@ -12,3 +12,5 @@ Rust ile hızlı bir ağ saldırı tespit sistemi (IDS). Paket yakalama için pc
 
 ## Üslup
 Türkçe, kısa ve sade açıkla.
+
+- Her modülden sonra git commit at
