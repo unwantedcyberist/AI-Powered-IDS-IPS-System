@@ -27,6 +27,13 @@ pub fn get_interface(index: usize) -> Option<Device> {
 
 /// Seçilen arayüzde paket yakalamaya başla
 pub fn start_capture(device: Device, engine: &mut RuleEngine) {
+    // Ctrl+C basıldığında temiz ve hatasız kapanması için dinleyici ekle
+    let _ = ctrlc::set_handler(|| {
+        println!();
+        logs::info("Ctrl+C algilandi. Program temiz bir sekilde kapatildi.");
+        std::process::exit(0);
+    });
+
     logs::info(&format!(
         "Dinleme baslatiliyor: {} ({})",
         device.name,
