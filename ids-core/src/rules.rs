@@ -7,6 +7,7 @@ use crate::parser::{Packet, Protocol};
 
 // ───────── Önem Seviyesi ─────────
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 pub enum Severity {
     Info,
     Warn,
@@ -147,6 +148,7 @@ impl RuleEngine {
     }
 
     /// Özel eşiklerle oluştur (test için kullanışlı)
+    #[allow(dead_code)]
     pub fn with_thresholds(
         icmp_threshold: usize,
         icmp_window: u64,
