@@ -62,21 +62,44 @@ impl fmt::Display for ParseError {
     }
 }
 
-// ───────── Ethernet Çerçevesini Çöz ─────────
-// Ethernet başlığı: 14 bayt (6 dst mac + 6 src mac + 2 EtherType)
-// EtherType 0x0800 = IPv4
+// ───────── Genel Paket Çözücü (Ethernet + Loopback + Raw IP) ─────────
+pub fn parse_packet(raw: &[u8]) -> Result<Packet, ParseError> {
+    if raw.len() < 4 {
+        return Err(ParseError::TooShort("Paket cok kisa (min 4 bayt)"));
+    }
+
+    // 1. Ethernet Çerçevesi mi? (min 14 bayt, EtherType 0x0800 = IPv4)
+    if raw.len() >= 14 && raw[12] == 0x08 && raw[13] == 0x00 {
+        return parse_ipv4(&raw[14..]);
+    }
+
+    // 2. Loopback Paketi mi? (Npcap DLT_NULL: ilk 4 bayt AF_INET = 2)
+    let family_le = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let family_be = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if (family_le == 2 || family_be == 2) && raw.len() >= 24 {
+        let ip_version = raw[4] >> 4;
+        if ip_version == 4 {
+            return parse_ipv4(&raw[4..]);
+        }
+    }
+
+    // 3. Doğrudan Ham IPv4 paketi mi? (İlk yarım bayt = 4)
+    if (raw[0] >> 4) == 4 && raw.len() >= 20 {
+        return parse_ipv4(raw);
+    }
+
+    // Desteklenmeyen başlık tipi
+    if raw.len() >= 14 {
+        let ether_type = u16::from_be_bytes([raw[12], raw[13]]);
+        Err(ParseError::UnsupportedEtherType(ether_type))
+    } else {
+        Err(ParseError::InvalidIpVersion(raw[0] >> 4))
+    }
+}
+
+// Geriye uyumluluk için
 pub fn parse_ethernet(raw: &[u8]) -> Result<Packet, ParseError> {
-    if raw.len() < 14 {
-        return Err(ParseError::TooShort("Ethernet basligi (min 14 bayt)"));
-    }
-
-    let ether_type = u16::from_be_bytes([raw[12], raw[13]]);
-
-    if ether_type != 0x0800 {
-        return Err(ParseError::UnsupportedEtherType(ether_type));
-    }
-
-    parse_ipv4(&raw[14..])
+    parse_packet(raw)
 }
 
 // ───────── IPv4 Başlığını Çöz ─────────
@@ -185,6 +208,36 @@ mod tests {
         assert_eq!(pkt.protocol, Protocol::TCP);
         assert_eq!(pkt.src_port, Some(8080));
         assert_eq!(pkt.dst_port, Some(80));
+    }
+
+    #[test]
+    fn test_parse_loopback_packet() {
+        // Npcap Loopback paketi: 4 bayt AF_INET (2) + IPv4 + TCP
+        let mut pkt = Vec::new();
+        // AF_INET = 2 (little-endian)
+        pkt.extend_from_slice(&[0x02, 0x00, 0x00, 0x00]);
+
+        // IPv4 başlığı
+        pkt.push(0x45); // Version=4, IHL=5
+        pkt.push(0x00);
+        pkt.extend_from_slice(&[0x00, 0x28]);
+        pkt.extend_from_slice(&[0x00, 0x00]);
+        pkt.extend_from_slice(&[0x00, 0x00]);
+        pkt.push(64);
+        pkt.push(6); // TCP
+        pkt.extend_from_slice(&[0x00, 0x00]);
+        pkt.extend_from_slice(&[127, 0, 0, 1]); // 127.0.0.1
+        pkt.extend_from_slice(&[127, 0, 0, 1]);
+
+        // TCP portları
+        pkt.extend_from_slice(&[0xC0, 0x01]); // Port 49153
+        pkt.extend_from_slice(&[0x11, 0x5C]); // Port 4444 (Metasploit)
+
+        let parsed = parse_packet(&pkt).expect("Loopback parse basarisiz");
+        assert_eq!(parsed.src_ip, Ipv4Addr::new(127, 0, 0, 1));
+        assert_eq!(parsed.dst_ip, Ipv4Addr::new(127, 0, 0, 1));
+        assert_eq!(parsed.dst_port, Some(4444));
+        assert_eq!(parsed.protocol, Protocol::TCP);
     }
 
     #[test]
