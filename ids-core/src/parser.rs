@@ -21,14 +21,30 @@ impl fmt::Display for Protocol {
     }
 }
 
+// ───────── TCP Bayrakları ─────────
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub struct TcpFlags {
+    pub syn: bool,
+    pub ack: bool,
+    pub fin: bool,
+    pub rst: bool,
+    pub psh: bool,
+    pub urg: bool,
+}
+
 // ───────── Paket Struct ─────────
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct Packet {
     pub src_ip: Ipv4Addr,
     pub dst_ip: Ipv4Addr,
     pub protocol: Protocol,
     pub src_port: Option<u16>,
     pub dst_port: Option<u16>,
+    pub tcp_flags: Option<TcpFlags>,
+    pub icmp_type: Option<u8>,
+    pub icmp_code: Option<u8>,
     pub payload_len: usize,
 }
 
@@ -136,6 +152,16 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
         _ => (None, None),
     };
 
+    let tcp_flags = match protocol {
+        Protocol::TCP => parse_tcp_flags(transport_data),
+        _ => None,
+    };
+
+    let (icmp_type, icmp_code) = match protocol {
+        Protocol::ICMP => parse_icmp(transport_data),
+        _ => (None, None),
+    };
+
     let payload_len = if transport_data.len() > 4 {
         transport_data.len() - 4
     } else {
@@ -148,6 +174,9 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
         protocol,
         src_port,
         dst_port,
+        tcp_flags,
+        icmp_type,
+        icmp_code,
         payload_len,
     })
 }
@@ -160,6 +189,30 @@ fn parse_ports(transport_data: &[u8]) -> (Option<u16>, Option<u16>) {
     let src_port = u16::from_be_bytes([transport_data[0], transport_data[1]]);
     let dst_port = u16::from_be_bytes([transport_data[2], transport_data[3]]);
     (Some(src_port), Some(dst_port))
+}
+
+// ───────── TCP Bayraklarını Çöz ─────────
+fn parse_tcp_flags(transport_data: &[u8]) -> Option<TcpFlags> {
+    if transport_data.len() < 14 {
+        return None;
+    }
+    let flags = transport_data[13];
+    Some(TcpFlags {
+        syn: (flags & 0x02) != 0,
+        ack: (flags & 0x10) != 0,
+        fin: (flags & 0x01) != 0,
+        rst: (flags & 0x04) != 0,
+        psh: (flags & 0x08) != 0,
+        urg: (flags & 0x20) != 0,
+    })
+}
+
+// ───────── ICMP Tip ve Kodunu Çöz ─────────
+fn parse_icmp(transport_data: &[u8]) -> (Option<u8>, Option<u8>) {
+    if transport_data.len() < 2 {
+        return (None, None);
+    }
+    (Some(transport_data[0]), Some(transport_data[1]))
 }
 
 // ───────── Birim Testleri ─────────
@@ -262,11 +315,36 @@ mod tests {
             protocol: Protocol::UDP,
             src_port: Some(12345),
             dst_port: Some(53),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
             payload_len: 32,
         };
         let display = format!("{}", pkt);
         assert!(display.contains("192.168.1.1"));
         assert!(display.contains("8.8.8.8"));
         assert!(display.contains("UDP"));
+    }
+
+    #[test]
+    fn test_parse_tcp_flags_and_icmp() {
+        // TCP paket testi (SYN + ACK: 0x12)
+        let mut tcp_data = vec![0u8; 20];
+        tcp_data[0..2].copy_from_slice(&8080u16.to_be_bytes());
+        tcp_data[2..4].copy_from_slice(&80u16.to_be_bytes());
+        tcp_data[13] = 0x12; // SYN (0x02) | ACK (0x10)
+        let flags = parse_tcp_flags(&tcp_data).expect("Flags parse edilemedi");
+        assert!(flags.syn);
+        assert!(flags.ack);
+        assert!(!flags.fin);
+        assert!(!flags.rst);
+        assert!(!flags.psh);
+        assert!(!flags.urg);
+
+        // ICMP paket testi (Echo Request: Type 8, Code 0)
+        let icmp_data = [8u8, 0u8, 0x00, 0x00];
+        let (icmp_type, icmp_code) = parse_icmp(&icmp_data);
+        assert_eq!(icmp_type, Some(8));
+        assert_eq!(icmp_code, Some(0));
     }
 }

@@ -68,6 +68,9 @@ fn run_tests() {
         protocol: parser::Protocol::TCP,
         src_port: Some(54321),
         dst_port: Some(80),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
         payload_len: 128,
     };
     check_and_log(&mut engine, &normal);
@@ -80,6 +83,9 @@ fn run_tests() {
         protocol: parser::Protocol::TCP,
         src_port: Some(12345),
         dst_port: Some(4444),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
         payload_len: 64,
     };
     check_and_log(&mut engine, &evil);
@@ -106,6 +112,9 @@ fn run_tests() {
             protocol: parser::Protocol::TCP,
             src_port: Some(45000),
             dst_port: Some(port),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
             payload_len: 0,
         };
         if check_and_log(&mut engine, &scan_pkt) {
@@ -129,6 +138,9 @@ fn run_tests() {
             protocol: parser::Protocol::ICMP,
             src_port: None,
             dst_port: None,
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
             payload_len: 64,
         };
         if check_and_log(&mut engine, &icmp_pkt) {

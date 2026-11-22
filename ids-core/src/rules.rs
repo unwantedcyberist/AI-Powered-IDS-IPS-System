@@ -298,6 +298,9 @@ mod tests {
             protocol: Protocol::TCP,
             src_port: Some(54321),
             dst_port: Some(dst_port),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
             payload_len: 0,
         }
     }
@@ -309,6 +312,9 @@ mod tests {
             protocol: Protocol::ICMP,
             src_port: None,
             dst_port: None,
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
             payload_len: 64,
         }
     }
