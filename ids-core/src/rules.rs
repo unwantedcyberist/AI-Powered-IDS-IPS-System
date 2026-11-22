@@ -42,6 +42,51 @@ impl fmt::Display for RuleMatch {
     }
 }
 
+// ───────── Kural Değerlendirme Sonucu ─────────
+#[derive(Debug, Clone)]
+pub enum EvaluationResult {
+    Alarm(RuleMatch),
+    Suppressed,
+    Clean,
+}
+
+#[allow(dead_code)]
+pub type RuleResult = EvaluationResult;
+
+impl PartialEq for EvaluationResult {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (EvaluationResult::Suppressed, EvaluationResult::Suppressed) => true,
+            (EvaluationResult::Clean, EvaluationResult::Clean) => true,
+            (EvaluationResult::Alarm(a), EvaluationResult::Alarm(b)) => {
+                a.rule_name == b.rule_name && a.severity == b.severity
+            }
+            _ => false,
+        }
+    }
+}
+
+impl EvaluationResult {
+    pub fn is_alarm(&self) -> bool {
+        matches!(self, EvaluationResult::Alarm(_))
+    }
+
+    pub fn is_suppressed(&self) -> bool {
+        matches!(self, EvaluationResult::Suppressed)
+    }
+
+    pub fn is_clean(&self) -> bool {
+        matches!(self, EvaluationResult::Clean)
+    }
+
+    pub fn alarm(self) -> Option<RuleMatch> {
+        match self {
+            EvaluationResult::Alarm(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
 // ───────── Bilinen Zararlı Portlar ─────────
 const DANGEROUS_PORTS: &[(u16, &str)] = &[
     (4444, "Metasploit varsayilan port"),
@@ -187,7 +232,7 @@ pub struct RuleEngine {
     port_scan_tracker: PortScanTracker,
     cooldowns: HashMap<(Ipv4Addr, String), Instant>,
     last_cleanup: Instant,
-    cooldown_duration: Duration,
+    pub cooldown_duration: Duration,
     cleanup_interval: Duration,
 }
 
@@ -210,6 +255,19 @@ impl RuleEngine {
             cooldown_duration: Duration::from_secs(30),
             cleanup_interval: Duration::from_secs(10),
         }
+    }
+
+    /// Cooldown süresi özelleştirilmiş kural motoru
+    #[allow(dead_code)]
+    pub fn with_cooldown(mut self, duration: Duration) -> Self {
+        self.cooldown_duration = duration;
+        self
+    }
+
+    /// Cooldown süresini değiştir
+    #[allow(dead_code)]
+    pub fn set_cooldown_duration(&mut self, duration: Duration) {
+        self.cooldown_duration = duration;
     }
 
     /// Özel port tarama eşiği ile kural motoru oluştur
@@ -254,9 +312,8 @@ impl RuleEngine {
     }
 
     /// Paketi tüm kurallara karşı değerlendir
-    /// İlk eşleşen kuralı döndürür (öncelik: zararlı port > port scan > ICMP flood)
-    /// Aynı kaynak IP ve aynı kural için 30 saniye cooldown uygulanır.
-    pub fn evaluate(&mut self, packet: &Packet) -> Option<RuleMatch> {
+    /// Sonuç: Alarm(RuleMatch), Suppressed (cooldown bastırdı) veya Clean (temiz)
+    pub fn evaluate(&mut self, packet: &Packet) -> EvaluationResult {
         let now = Instant::now();
 
         // Periyodik temizlik
@@ -274,19 +331,19 @@ impl RuleEngine {
         } else if let Some(m) = self.check_icmp_flood(packet) {
             ("ICMP_FLOOD".to_string(), m)
         } else {
-            return None;
+            return EvaluationResult::Clean;
         };
 
-        // Cooldown kontrolü: aynı kaynak IP ve aynı kural için 30 saniye
+        // Cooldown kontrolü: aynı kaynak IP ve aynı kural için
         let cooldown_key = (packet.src_ip, rule_key);
         if let Some(&last_time) = self.cooldowns.get(&cooldown_key) {
             if now.duration_since(last_time) < self.cooldown_duration {
-                return None;
+                return EvaluationResult::Suppressed;
             }
         }
 
         self.cooldowns.insert(cooldown_key, now);
-        Some(rule_match)
+        EvaluationResult::Alarm(rule_match)
     }
 
     // ─── Kural 1: Zararlı Port ───
@@ -397,18 +454,18 @@ mod tests {
         let mut engine = RuleEngine::new();
         let pkt = make_tcp_packet([192, 168, 1, 50], 4444); // Metasploit portu
         let result = engine.evaluate(&pkt);
-        assert!(result.is_some());
-        let m = result.unwrap();
-        assert_eq!(m.severity, Severity::Alert);
-        assert!(m.rule_name.contains("Metasploit"));
+        assert!(result.is_alarm());
+        if let EvaluationResult::Alarm(m) = result {
+            assert_eq!(m.severity, Severity::Alert);
+            assert!(m.rule_name.contains("Metasploit"));
+        }
     }
 
     #[test]
     fn test_safe_port_no_match() {
         let mut engine = RuleEngine::new();
         let pkt = make_tcp_packet([192, 168, 1, 50], 80); // Normal HTTP portu
-        let result = engine.evaluate(&pkt);
-        assert!(result.is_none());
+        assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
     }
 
     #[test]
@@ -417,19 +474,20 @@ mod tests {
         let mut engine = RuleEngine::with_thresholds(50, 10, 5, 10);
         let src = [192, 168, 1, 99];
 
-        // 4 farklı port → henüz alarm yok
+        // 4 farklı port → henüz alarm yok (temiz)
         for port in [22, 80, 443, 8080] {
             let pkt = make_tcp_packet(src, port);
-            assert!(engine.evaluate(&pkt).is_none());
+            assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
         }
 
         // 5. farklı port → alarm!
         let pkt = make_tcp_packet(src, 3389);
         let result = engine.evaluate(&pkt);
-        assert!(result.is_some());
-        let m = result.unwrap();
-        assert_eq!(m.severity, Severity::Warn);
-        assert!(m.rule_name.contains("PORT_SCAN"));
+        assert!(result.is_alarm());
+        if let EvaluationResult::Alarm(m) = result {
+            assert_eq!(m.severity, Severity::Warn);
+            assert!(m.rule_name.contains("PORT_SCAN"));
+        }
     }
 
     #[test]
@@ -438,19 +496,20 @@ mod tests {
         let mut engine = RuleEngine::with_thresholds(5, 10, 10, 10);
         let src = [10, 0, 0, 55];
 
-        // 4 ping → henüz alarm yok
+        // 4 ping → henüz alarm yok (temiz)
         for _ in 0..4 {
             let pkt = make_icmp_packet(src);
-            assert!(engine.evaluate(&pkt).is_none());
+            assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
         }
 
         // 5. ping → alarm!
         let pkt = make_icmp_packet(src);
         let result = engine.evaluate(&pkt);
-        assert!(result.is_some());
-        let m = result.unwrap();
-        assert_eq!(m.severity, Severity::Alert);
-        assert!(m.rule_name.contains("ICMP_FLOOD"));
+        assert!(result.is_alarm());
+        if let EvaluationResult::Alarm(m) = result {
+            assert_eq!(m.severity, Severity::Alert);
+            assert!(m.rule_name.contains("ICMP_FLOOD"));
+        }
     }
 
     #[test]
@@ -458,7 +517,7 @@ mod tests {
         let mut engine = RuleEngine::new();
         // Normal HTTP trafiği
         let pkt = make_tcp_packet([192, 168, 1, 10], 443);
-        assert!(engine.evaluate(&pkt).is_none());
+        assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
     }
 
     #[test]
@@ -467,7 +526,7 @@ mod tests {
         for &(port, _) in DANGEROUS_PORTS {
             let pkt = make_tcp_packet([172, 16, 0, 1], port);
             let result = engine.evaluate(&pkt);
-            assert!(result.is_some(), "Port {} tespiti basarisiz!", port);
+            assert!(result.is_alarm(), "Port {} tespiti basarisiz!", port);
         }
     }
 
@@ -475,9 +534,27 @@ mod tests {
     fn test_cooldown_same_rule_and_ip() {
         let mut engine = RuleEngine::new();
         let pkt = make_tcp_packet([192, 168, 1, 50], 4444);
-        assert!(engine.evaluate(&pkt).is_some());
+        assert!(engine.evaluate(&pkt).is_alarm());
         // Aynı IP ve aynı kural için cooldown devrede olmalı
-        assert!(engine.evaluate(&pkt).is_none());
+        assert_eq!(engine.evaluate(&pkt), EvaluationResult::Suppressed);
+    }
+
+    #[test]
+    fn test_cooldown_expiration() {
+        let mut engine = RuleEngine::new();
+        let pkt = make_tcp_packet([192, 168, 1, 50], 4444);
+
+        // 1. paket: Varsayılan 30s cooldown ile Alarm verilmeli
+        assert!(engine.evaluate(&pkt).is_alarm());
+
+        // Hemen ardından gelen 2. paket: Cooldown devrede, bastırılmalı
+        assert_eq!(engine.evaluate(&pkt), EvaluationResult::Suppressed);
+
+        // Cooldown süresini 0 milisaniyeye indiriyoruz (beklemeden süresi dolsun)
+        engine.cooldown_duration = Duration::from_millis(0);
+
+        // 3. paket: Cooldown süresi dolduğu için tekrar Alarm verilmeli
+        assert!(engine.evaluate(&pkt).is_alarm());
     }
 
     #[test]
@@ -490,18 +567,18 @@ mod tests {
         // Hedef A'ya 4 port tara
         for port in [21, 22, 23, 25] {
             let pkt = make_tcp_packet_to_dst(src, dst_a, port);
-            assert!(engine.evaluate(&pkt).is_none());
+            assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
         }
 
         // Hedef B'ye 4 port tara (farklı hedef, eşik 5 aşılmamalı)
         for port in [80, 443, 8080, 8000] {
             let pkt = make_tcp_packet_to_dst(src, dst_b, port);
-            assert!(engine.evaluate(&pkt).is_none());
+            assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
         }
 
         // Hedef A'ya 5. portu tara -> Şimdi alarm verilmeli!
         let pkt = make_tcp_packet_to_dst(src, dst_a, 3389);
-        assert!(engine.evaluate(&pkt).is_some());
+        assert!(engine.evaluate(&pkt).is_alarm());
     }
 
     #[test]

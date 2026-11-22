@@ -63,7 +63,7 @@ pub fn start_capture(device: Device, engine: &mut RuleEngine) {
                 match parser::parse_ethernet(packet.data) {
                     Ok(parsed) => {
                         // Çözülen paketi kural motoruna gönder
-                        if let Some(rule_match) = engine.evaluate(&parsed) {
+                        if let Some(rule_match) = engine.evaluate(&parsed).alarm() {
                             alert_count += 1;
                             match rule_match.severity {
                                 crate::rules::Severity::Alert => {

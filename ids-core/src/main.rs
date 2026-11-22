@@ -158,7 +158,7 @@ fn run_tests() {
 
 fn check_and_log(engine: &mut rules::RuleEngine, packet: &parser::Packet) -> bool {
     match engine.evaluate(packet) {
-        Some(rule_match) => {
+        rules::EvaluationResult::Alarm(rule_match) => {
             match rule_match.severity {
                 rules::Severity::Alert => logs::alert(&format!("{}", rule_match)),
                 rules::Severity::Warn => logs::warn(&format!("{}", rule_match)),
@@ -166,7 +166,11 @@ fn check_and_log(engine: &mut rules::RuleEngine, packet: &parser::Packet) -> boo
             }
             true
         }
-        None => {
+        rules::EvaluationResult::Suppressed => {
+            // Cooldown nedeniyle bastırıldı: hiçbir şey loglama
+            false
+        }
+        rules::EvaluationResult::Clean => {
             logs::info(&format!("Temiz trafik: {}", packet));
             false
         }
