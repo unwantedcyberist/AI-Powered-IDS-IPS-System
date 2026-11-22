@@ -90,21 +90,54 @@ impl FloodTracker {
     }
 }
 
+// ───────── Port Tarama Eşik Yapılandırması ─────────
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortScanThreshold {
+    pub threshold: usize, // kaç farklı port = alarm
+    pub window: Duration, // kaç saniye içinde
+}
+
+#[allow(dead_code)]
+pub type PortScanConfig = PortScanThreshold;
+
+impl Default for PortScanThreshold {
+    fn default() -> Self {
+        Self {
+            threshold: 10,
+            window: Duration::from_secs(10),
+        }
+    }
+}
+
+impl PortScanThreshold {
+    pub fn new(threshold: usize, window_secs: u64) -> Self {
+        Self {
+            threshold,
+            window: Duration::from_secs(window_secs),
+        }
+    }
+}
+
 // ───────── Port Tarama Takipçisi ─────────
 #[derive(Debug)]
 struct PortScanTracker {
     /// IP → (hedef portlar listesi, zaman damgaları)
     scans: HashMap<Ipv4Addr, Vec<(u16, Instant)>>,
-    threshold: usize,       // kaç farklı port = alarm
-    window: Duration,
+    threshold: PortScanThreshold,
 }
 
 impl PortScanTracker {
     fn new(threshold: usize, window_secs: u64) -> Self {
         Self {
             scans: HashMap::new(),
+            threshold: PortScanThreshold::new(threshold, window_secs),
+        }
+    }
+
+    fn from_threshold(threshold: PortScanThreshold) -> Self {
+        Self {
+            scans: HashMap::new(),
             threshold,
-            window: Duration::from_secs(window_secs),
         }
     }
 
@@ -114,14 +147,14 @@ impl PortScanTracker {
         let entries = self.scans.entry(src_ip).or_insert_with(Vec::new);
 
         // Zaman penceresi dışındakileri temizle
-        entries.retain(|(_, t)| now.duration_since(*t) < self.window);
+        entries.retain(|(_, t)| now.duration_since(*t) < self.threshold.window);
 
         // Aynı portu tekrar ekleme
         if !entries.iter().any(|(p, _)| *p == dst_port) {
             entries.push((dst_port, now));
         }
 
-        entries.len() >= self.threshold
+        entries.len() >= self.threshold.threshold
     }
 
     fn unique_ports(&self, ip: &Ipv4Addr) -> usize {
@@ -136,6 +169,12 @@ pub struct RuleEngine {
     port_scan_tracker: PortScanTracker,
 }
 
+impl Default for RuleEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RuleEngine {
     /// Varsayılan eşiklerle yeni kural motoru oluştur
     /// - ICMP flood: 10 saniyede 50 ping → alert
@@ -143,7 +182,16 @@ impl RuleEngine {
     pub fn new() -> Self {
         Self {
             icmp_tracker: FloodTracker::new(50, 10),
-            port_scan_tracker: PortScanTracker::new(10, 10),
+            port_scan_tracker: PortScanTracker::from_threshold(PortScanThreshold::default()),
+        }
+    }
+
+    /// Özel port tarama eşiği ile kural motoru oluştur
+    #[allow(dead_code)]
+    pub fn with_port_scan_threshold(threshold: PortScanThreshold) -> Self {
+        Self {
+            icmp_tracker: FloodTracker::new(50, 10),
+            port_scan_tracker: PortScanTracker::from_threshold(threshold),
         }
     }
 
