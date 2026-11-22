@@ -95,17 +95,69 @@ fn run_tests() {
         Err(e) => logs::alert(&format!("Parse hatasi: {}", e)),
     }
 
+    // Test 4: Port Tarama (11 farklı porta TCP paketi)
+    logs::info("--- Test 4: Sahte Port Tarama (11 farkli port) ---");
+    let scan_ip = std::net::Ipv4Addr::new(192, 168, 1, 150);
+    let mut scan_alarm_triggered = false;
+    for port in 10001..=10011 {
+        let scan_pkt = parser::Packet {
+            src_ip: scan_ip,
+            dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+            protocol: parser::Protocol::TCP,
+            src_port: Some(45000),
+            dst_port: Some(port),
+            payload_len: 0,
+        };
+        if check_and_log(&mut engine, &scan_pkt) {
+            scan_alarm_triggered = true;
+        }
+    }
+    if scan_alarm_triggered {
+        logs::alert(">> Test 4 Sonucu: Port tarama tespiti basarili (Alarm verildi).");
+    } else {
+        logs::warn(">> Test 4 Sonucu: Port tarama tespit edilemedi (Alarm verilmedi)!");
+    }
+
+    // Test 5: ICMP Flood (60 adet ping paketi)
+    logs::info("--- Test 5: Sahte ICMP Flood (60 adet paket) ---");
+    let flood_ip = std::net::Ipv4Addr::new(192, 168, 1, 200);
+    let mut flood_alarm_triggered = false;
+    for _ in 0..60 {
+        let icmp_pkt = parser::Packet {
+            src_ip: flood_ip,
+            dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+            protocol: parser::Protocol::ICMP,
+            src_port: None,
+            dst_port: None,
+            payload_len: 64,
+        };
+        if check_and_log(&mut engine, &icmp_pkt) {
+            flood_alarm_triggered = true;
+        }
+    }
+    if flood_alarm_triggered {
+        logs::alert(">> Test 5 Sonucu: ICMP flood tespiti basarili (Alarm verildi).");
+    } else {
+        logs::warn(">> Test 5 Sonucu: ICMP flood tespit edilemedi (Alarm verilmedi)!");
+    }
+
     logs::info("Testler tamamlandi.");
 }
 
-fn check_and_log(engine: &mut rules::RuleEngine, packet: &parser::Packet) {
+fn check_and_log(engine: &mut rules::RuleEngine, packet: &parser::Packet) -> bool {
     match engine.evaluate(packet) {
-        Some(rule_match) => match rule_match.severity {
-            rules::Severity::Alert => logs::alert(&format!("{}", rule_match)),
-            rules::Severity::Warn => logs::warn(&format!("{}", rule_match)),
-            rules::Severity::Info => logs::info(&format!("{}", rule_match)),
-        },
-        None => logs::info(&format!("Temiz trafik: {}", packet)),
+        Some(rule_match) => {
+            match rule_match.severity {
+                rules::Severity::Alert => logs::alert(&format!("{}", rule_match)),
+                rules::Severity::Warn => logs::warn(&format!("{}", rule_match)),
+                rules::Severity::Info => logs::info(&format!("{}", rule_match)),
+            }
+            true
+        }
+        None => {
+            logs::info(&format!("Temiz trafik: {}", packet));
+            false
+        }
     }
 }
 
