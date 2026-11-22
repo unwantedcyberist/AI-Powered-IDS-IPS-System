@@ -23,7 +23,6 @@ impl fmt::Display for Protocol {
 
 // ───────── TCP Bayrakları ─────────
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)]
 pub struct TcpFlags {
     pub syn: bool,
     pub ack: bool,
@@ -35,7 +34,6 @@ pub struct TcpFlags {
 
 // ───────── Paket Struct ─────────
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct Packet {
     pub src_ip: Ipv4Addr,
     pub dst_ip: Ipv4Addr,

@@ -36,8 +36,8 @@ impl fmt::Display for RuleMatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "[{}] {} | {}",
-            self.severity, self.rule_name, self.packet
+            "{} | {}",
+            self.rule_name, self.packet
         )
     }
 }
@@ -88,6 +88,15 @@ impl FloodTracker {
     fn count(&self, ip: &Ipv4Addr) -> usize {
         self.counts.get(ip).map_or(0, |v| v.len())
     }
+
+    /// Süresi dolmuş eski kayıtları temizle
+    fn cleanup(&mut self, now: Instant) {
+        let window = self.window;
+        self.counts.retain(|_, timestamps| {
+            timestamps.retain(|t| now.duration_since(*t) < window);
+            !timestamps.is_empty()
+        });
+    }
 }
 
 // ───────── Port Tarama Eşik Yapılandırması ─────────
@@ -121,8 +130,8 @@ impl PortScanThreshold {
 // ───────── Port Tarama Takipçisi ─────────
 #[derive(Debug)]
 struct PortScanTracker {
-    /// IP → (hedef portlar listesi, zaman damgaları)
-    scans: HashMap<Ipv4Addr, Vec<(u16, Instant)>>,
+    /// (Kaynak IP, Hedef IP) → (hedef portlar listesi, zaman damgaları)
+    scans: HashMap<(Ipv4Addr, Ipv4Addr), Vec<(u16, Instant)>>,
     threshold: PortScanThreshold,
 }
 
@@ -141,10 +150,10 @@ impl PortScanTracker {
         }
     }
 
-    /// Bir IP'nin hedef portunu kaydet, eşik aşıldıysa true dön
-    fn record(&mut self, src_ip: Ipv4Addr, dst_port: u16) -> bool {
+    /// Bir IP çiftinin hedef portunu kaydet, eşik aşıldıysa true dön
+    fn record(&mut self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, dst_port: u16) -> bool {
         let now = Instant::now();
-        let entries = self.scans.entry(src_ip).or_insert_with(Vec::new);
+        let entries = self.scans.entry((src_ip, dst_ip)).or_insert_with(Vec::new);
 
         // Zaman penceresi dışındakileri temizle
         entries.retain(|(_, t)| now.duration_since(*t) < self.threshold.window);
@@ -157,8 +166,17 @@ impl PortScanTracker {
         entries.len() >= self.threshold.threshold
     }
 
-    fn unique_ports(&self, ip: &Ipv4Addr) -> usize {
-        self.scans.get(ip).map_or(0, |v| v.len())
+    fn unique_ports(&self, src_ip: &Ipv4Addr, dst_ip: &Ipv4Addr) -> usize {
+        self.scans.get(&(*src_ip, *dst_ip)).map_or(0, |v| v.len())
+    }
+
+    /// Süresi dolmuş eski kayıtları temizle
+    fn cleanup(&mut self, now: Instant) {
+        let window = self.threshold.window;
+        self.scans.retain(|_, entries| {
+            entries.retain(|(_, t)| now.duration_since(*t) < window);
+            !entries.is_empty()
+        });
     }
 }
 
@@ -167,6 +185,10 @@ impl PortScanTracker {
 pub struct RuleEngine {
     icmp_tracker: FloodTracker,
     port_scan_tracker: PortScanTracker,
+    cooldowns: HashMap<(Ipv4Addr, String), Instant>,
+    last_cleanup: Instant,
+    cooldown_duration: Duration,
+    cleanup_interval: Duration,
 }
 
 impl Default for RuleEngine {
@@ -183,6 +205,10 @@ impl RuleEngine {
         Self {
             icmp_tracker: FloodTracker::new(50, 10),
             port_scan_tracker: PortScanTracker::from_threshold(PortScanThreshold::default()),
+            cooldowns: HashMap::new(),
+            last_cleanup: Instant::now(),
+            cooldown_duration: Duration::from_secs(30),
+            cleanup_interval: Duration::from_secs(10),
         }
     }
 
@@ -192,6 +218,10 @@ impl RuleEngine {
         Self {
             icmp_tracker: FloodTracker::new(50, 10),
             port_scan_tracker: PortScanTracker::from_threshold(threshold),
+            cooldowns: HashMap::new(),
+            last_cleanup: Instant::now(),
+            cooldown_duration: Duration::from_secs(30),
+            cleanup_interval: Duration::from_secs(10),
         }
     }
 
@@ -206,28 +236,57 @@ impl RuleEngine {
         Self {
             icmp_tracker: FloodTracker::new(icmp_threshold, icmp_window),
             port_scan_tracker: PortScanTracker::new(scan_threshold, scan_window),
+            cooldowns: HashMap::new(),
+            last_cleanup: Instant::now(),
+            cooldown_duration: Duration::from_secs(30),
+            cleanup_interval: Duration::from_secs(10),
         }
+    }
+
+    /// Süresi dolmuş kayıtları temizle (bellek şişmesini önlemek için)
+    fn cleanup_expired(&mut self, now: Instant) {
+        self.icmp_tracker.cleanup(now);
+        self.port_scan_tracker.cleanup(now);
+        let cooldown_dur = self.cooldown_duration;
+        self.cooldowns.retain(|_, last_time| {
+            now.duration_since(*last_time) < cooldown_dur
+        });
     }
 
     /// Paketi tüm kurallara karşı değerlendir
     /// İlk eşleşen kuralı döndürür (öncelik: zararlı port > port scan > ICMP flood)
+    /// Aynı kaynak IP ve aynı kural için 30 saniye cooldown uygulanır.
     pub fn evaluate(&mut self, packet: &Packet) -> Option<RuleMatch> {
-        // Kural 1: Zararlı port kontrolü
-        if let Some(m) = self.check_dangerous_port(packet) {
-            return Some(m);
+        let now = Instant::now();
+
+        // Periyodik temizlik
+        if now.duration_since(self.last_cleanup) >= self.cleanup_interval {
+            self.cleanup_expired(now);
+            self.last_cleanup = now;
         }
 
-        // Kural 2: Port tarama tespiti (TCP)
-        if let Some(m) = self.check_port_scan(packet) {
-            return Some(m);
+        // Kural eşleşmelerini kontrol et (kural anahtarı, RuleMatch)
+        let (rule_key, rule_match) = if let Some(m) = self.check_dangerous_port(packet) {
+            let port = packet.dst_port.unwrap_or(0);
+            (format!("ZARARLI_PORT:{}", port), m)
+        } else if let Some(m) = self.check_port_scan(packet) {
+            ("PORT_SCAN".to_string(), m)
+        } else if let Some(m) = self.check_icmp_flood(packet) {
+            ("ICMP_FLOOD".to_string(), m)
+        } else {
+            return None;
+        };
+
+        // Cooldown kontrolü: aynı kaynak IP ve aynı kural için 30 saniye
+        let cooldown_key = (packet.src_ip, rule_key);
+        if let Some(&last_time) = self.cooldowns.get(&cooldown_key) {
+            if now.duration_since(last_time) < self.cooldown_duration {
+                return None;
+            }
         }
 
-        // Kural 3: ICMP flood tespiti
-        if let Some(m) = self.check_icmp_flood(packet) {
-            return Some(m);
-        }
-
-        None
+        self.cooldowns.insert(cooldown_key, now);
+        Some(rule_match)
     }
 
     // ─── Kural 1: Zararlı Port ───
@@ -254,8 +313,8 @@ impl RuleEngine {
 
         let dst_port = packet.dst_port?;
 
-        if self.port_scan_tracker.record(packet.src_ip, dst_port) {
-            let count = self.port_scan_tracker.unique_ports(&packet.src_ip);
+        if self.port_scan_tracker.record(packet.src_ip, packet.dst_ip, dst_port) {
+            let count = self.port_scan_tracker.unique_ports(&packet.src_ip, &packet.dst_ip);
             return Some(RuleMatch {
                 rule_name: format!(
                     "PORT_SCAN: {} farkli port tarandi (esik asildi)",
@@ -295,6 +354,20 @@ mod tests {
         Packet {
             src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
             dst_ip: Ipv4Addr::new(10, 0, 0, 1),
+            protocol: Protocol::TCP,
+            src_port: Some(54321),
+            dst_port: Some(dst_port),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            payload_len: 0,
+        }
+    }
+
+    fn make_tcp_packet_to_dst(src_ip: [u8; 4], dst_ip: [u8; 4], dst_port: u16) -> Packet {
+        Packet {
+            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
+            dst_ip: Ipv4Addr::new(dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3]),
             protocol: Protocol::TCP,
             src_port: Some(54321),
             dst_port: Some(dst_port),
@@ -396,5 +469,49 @@ mod tests {
             let result = engine.evaluate(&pkt);
             assert!(result.is_some(), "Port {} tespiti basarisiz!", port);
         }
+    }
+
+    #[test]
+    fn test_cooldown_same_rule_and_ip() {
+        let mut engine = RuleEngine::new();
+        let pkt = make_tcp_packet([192, 168, 1, 50], 4444);
+        assert!(engine.evaluate(&pkt).is_some());
+        // Aynı IP ve aynı kural için cooldown devrede olmalı
+        assert!(engine.evaluate(&pkt).is_none());
+    }
+
+    #[test]
+    fn test_port_scan_dst_ip_isolation() {
+        let mut engine = RuleEngine::with_thresholds(50, 10, 5, 10);
+        let src = [192, 168, 1, 99];
+        let dst_a = [10, 0, 0, 1];
+        let dst_b = [10, 0, 0, 2];
+
+        // Hedef A'ya 4 port tara
+        for port in [21, 22, 23, 25] {
+            let pkt = make_tcp_packet_to_dst(src, dst_a, port);
+            assert!(engine.evaluate(&pkt).is_none());
+        }
+
+        // Hedef B'ye 4 port tara (farklı hedef, eşik 5 aşılmamalı)
+        for port in [80, 443, 8080, 8000] {
+            let pkt = make_tcp_packet_to_dst(src, dst_b, port);
+            assert!(engine.evaluate(&pkt).is_none());
+        }
+
+        // Hedef A'ya 5. portu tara -> Şimdi alarm verilmeli!
+        let pkt = make_tcp_packet_to_dst(src, dst_a, 3389);
+        assert!(engine.evaluate(&pkt).is_some());
+    }
+
+    #[test]
+    fn test_cleanup_expired_records() {
+        let mut tracker = FloodTracker::new(5, 0); // 0 saniye pencere = anında süresi dolar
+        let ip = Ipv4Addr::new(192, 168, 1, 1);
+        tracker.record(ip);
+        assert_eq!(tracker.count(&ip), 1);
+
+        tracker.cleanup(Instant::now());
+        assert_eq!(tracker.count(&ip), 0);
     }
 }
