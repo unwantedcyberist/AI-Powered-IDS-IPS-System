@@ -139,8 +139,8 @@ fn run_tests() {
             src_port: None,
             dst_port: None,
             tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
+            icmp_type: Some(8),  // Echo Request
+            icmp_code: Some(0),
             payload_len: 64,
         };
         if check_and_log(&mut engine, &icmp_pkt) {
@@ -151,6 +151,36 @@ fn run_tests() {
         logs::alert(">> Test 5 Sonucu: ICMP flood tespiti basarili (Alarm verildi).");
     } else {
         logs::warn(">> Test 5 Sonucu: ICMP flood tespit edilemedi (Alarm verilmedi)!");
+    }
+
+    // Test 6: SYN Flood (sadece SYN bayraklı yoğun trafik)
+    logs::info("--- Test 6: Sahte SYN Flood (15 adet SYN paketi, esik=10) ---");
+    let mut syn_engine = rules::RuleEngine::with_thresholds(50, 10, 10, 10, 10, 10);
+    let syn_ip = std::net::Ipv4Addr::new(192, 168, 1, 250);
+    let mut syn_alarm_triggered = false;
+    for _ in 0..15 {
+        let syn_pkt = parser::Packet {
+            src_ip: syn_ip,
+            dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+            protocol: parser::Protocol::TCP,
+            src_port: Some(50000),
+            dst_port: Some(80),
+            tcp_flags: Some(parser::TcpFlags {
+                syn: true, ack: false, fin: false,
+                rst: false, psh: false, urg: false,
+            }),
+            icmp_type: None,
+            icmp_code: None,
+            payload_len: 0,
+        };
+        if check_and_log(&mut syn_engine, &syn_pkt) {
+            syn_alarm_triggered = true;
+        }
+    }
+    if syn_alarm_triggered {
+        logs::alert(">> Test 6 Sonucu: SYN Flood tespiti basarili (Alarm verildi).");
+    } else {
+        logs::warn(">> Test 6 Sonucu: SYN Flood tespit edilemedi (Alarm verilmedi)!");
     }
 
     logs::info("Testler tamamlandi.");

@@ -67,14 +67,17 @@ impl PartialEq for EvaluationResult {
 }
 
 impl EvaluationResult {
+    #[allow(dead_code)]
     pub fn is_alarm(&self) -> bool {
         matches!(self, EvaluationResult::Alarm(_))
     }
 
+    #[allow(dead_code)]
     pub fn is_suppressed(&self) -> bool {
         matches!(self, EvaluationResult::Suppressed)
     }
 
+    #[allow(dead_code)]
     pub fn is_clean(&self) -> bool {
         matches!(self, EvaluationResult::Clean)
     }
@@ -229,6 +232,7 @@ impl PortScanTracker {
 #[derive(Debug)]
 pub struct RuleEngine {
     icmp_tracker: FloodTracker,
+    syn_flood_tracker: FloodTracker,
     port_scan_tracker: PortScanTracker,
     cooldowns: HashMap<(Ipv4Addr, String), Instant>,
     last_cleanup: Instant,
@@ -249,6 +253,7 @@ impl RuleEngine {
     pub fn new() -> Self {
         Self {
             icmp_tracker: FloodTracker::new(50, 10),
+            syn_flood_tracker: FloodTracker::new(100, 10),
             port_scan_tracker: PortScanTracker::from_threshold(PortScanThreshold::default()),
             cooldowns: HashMap::new(),
             last_cleanup: Instant::now(),
@@ -275,6 +280,7 @@ impl RuleEngine {
     pub fn with_port_scan_threshold(threshold: PortScanThreshold) -> Self {
         Self {
             icmp_tracker: FloodTracker::new(50, 10),
+            syn_flood_tracker: FloodTracker::new(100, 10),
             port_scan_tracker: PortScanTracker::from_threshold(threshold),
             cooldowns: HashMap::new(),
             last_cleanup: Instant::now(),
@@ -290,9 +296,12 @@ impl RuleEngine {
         icmp_window: u64,
         scan_threshold: usize,
         scan_window: u64,
+        syn_threshold: usize,
+        syn_window: u64,
     ) -> Self {
         Self {
             icmp_tracker: FloodTracker::new(icmp_threshold, icmp_window),
+            syn_flood_tracker: FloodTracker::new(syn_threshold, syn_window),
             port_scan_tracker: PortScanTracker::new(scan_threshold, scan_window),
             cooldowns: HashMap::new(),
             last_cleanup: Instant::now(),
@@ -304,6 +313,7 @@ impl RuleEngine {
     /// Süresi dolmuş kayıtları temizle (bellek şişmesini önlemek için)
     fn cleanup_expired(&mut self, now: Instant) {
         self.icmp_tracker.cleanup(now);
+        self.syn_flood_tracker.cleanup(now);
         self.port_scan_tracker.cleanup(now);
         let cooldown_dur = self.cooldown_duration;
         self.cooldowns.retain(|_, last_time| {
@@ -326,6 +336,8 @@ impl RuleEngine {
         let (rule_key, rule_match) = if let Some(m) = self.check_dangerous_port(packet) {
             let port = packet.dst_port.unwrap_or(0);
             (format!("ZARARLI_PORT:{}", port), m)
+        } else if let Some(m) = self.check_syn_flood(packet) {
+            ("SYN_FLOOD".to_string(), m)
         } else if let Some(m) = self.check_port_scan(packet) {
             ("PORT_SCAN".to_string(), m)
         } else if let Some(m) = self.check_icmp_flood(packet) {
@@ -390,10 +402,41 @@ impl RuleEngine {
             return None;
         }
 
+        // Sadece Echo Request (Type 8) paketlerini say
+        if let Some(icmp_type) = packet.icmp_type {
+            if icmp_type != 8 {
+                return None;
+            }
+        }
+
         if self.icmp_tracker.record(packet.src_ip) {
             let count = self.icmp_tracker.count(&packet.src_ip);
+            let icmp_code = packet.icmp_code.unwrap_or(0);
             return Some(RuleMatch {
-                rule_name: format!("ICMP_FLOOD: {} ping (esik asildi)", count),
+                rule_name: format!("ICMP_FLOOD: {} ping (esik asildi, code={})", count, icmp_code),
+                severity: Severity::Alert,
+                packet: packet.clone(),
+            });
+        }
+        None
+    }
+
+    // ─── Kural 4: SYN Flood ───
+    fn check_syn_flood(&mut self, packet: &Packet) -> Option<RuleMatch> {
+        if packet.protocol != Protocol::TCP {
+            return None;
+        }
+
+        // Sadece saf SYN paketleri (SYN=1, ACK=0)
+        let flags = packet.tcp_flags.as_ref()?;
+        if !flags.syn || flags.ack {
+            return None;
+        }
+
+        if self.syn_flood_tracker.record(packet.src_ip) {
+            let count = self.syn_flood_tracker.count(&packet.src_ip);
+            return Some(RuleMatch {
+                rule_name: format!("SYN_FLOOD: {} SYN paketi (esik asildi)", count),
                 severity: Severity::Alert,
                 packet: packet.clone(),
             });
@@ -406,6 +449,7 @@ impl RuleEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::TcpFlags;
 
     fn make_tcp_packet(src_ip: [u8; 4], dst_port: u16) -> Packet {
         Packet {
@@ -443,8 +487,8 @@ mod tests {
             src_port: None,
             dst_port: None,
             tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
+            icmp_type: Some(8),  // Echo Request
+            icmp_code: Some(0),
             payload_len: 64,
         }
     }
@@ -471,7 +515,7 @@ mod tests {
     #[test]
     fn test_port_scan_detection() {
         // Eşik: 5 farklı port = alarm (test için düşük)
-        let mut engine = RuleEngine::with_thresholds(50, 10, 5, 10);
+        let mut engine = RuleEngine::with_thresholds(50, 10, 5, 10, 100, 10);
         let src = [192, 168, 1, 99];
 
         // 4 farklı port → henüz alarm yok (temiz)
@@ -493,7 +537,7 @@ mod tests {
     #[test]
     fn test_icmp_flood_detection() {
         // Eşik: 5 ping = alarm (test için düşük)
-        let mut engine = RuleEngine::with_thresholds(5, 10, 10, 10);
+        let mut engine = RuleEngine::with_thresholds(5, 10, 10, 10, 100, 10);
         let src = [10, 0, 0, 55];
 
         // 4 ping → henüz alarm yok (temiz)
@@ -559,7 +603,7 @@ mod tests {
 
     #[test]
     fn test_port_scan_dst_ip_isolation() {
-        let mut engine = RuleEngine::with_thresholds(50, 10, 5, 10);
+        let mut engine = RuleEngine::with_thresholds(50, 10, 5, 10, 100, 10);
         let src = [192, 168, 1, 99];
         let dst_a = [10, 0, 0, 1];
         let dst_b = [10, 0, 0, 2];
@@ -590,5 +634,69 @@ mod tests {
 
         tracker.cleanup(Instant::now());
         assert_eq!(tracker.count(&ip), 0);
+    }
+
+    // ─── SYN Flood Test Yardımcıları ───
+
+    fn make_syn_packet(src_ip: [u8; 4], dst_port: u16) -> Packet {
+        Packet {
+            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
+            dst_ip: Ipv4Addr::new(10, 0, 0, 1),
+            protocol: Protocol::TCP,
+            src_port: Some(54321),
+            dst_port: Some(dst_port),
+            tcp_flags: Some(TcpFlags { syn: true, ack: false, fin: false, rst: false, psh: false, urg: false }),
+            icmp_type: None,
+            icmp_code: None,
+            payload_len: 0,
+        }
+    }
+
+    fn make_syn_ack_packet(src_ip: [u8; 4], dst_port: u16) -> Packet {
+        Packet {
+            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
+            dst_ip: Ipv4Addr::new(10, 0, 0, 1),
+            protocol: Protocol::TCP,
+            src_port: Some(54321),
+            dst_port: Some(dst_port),
+            tcp_flags: Some(TcpFlags { syn: true, ack: true, fin: false, rst: false, psh: false, urg: false }),
+            icmp_type: None,
+            icmp_code: None,
+            payload_len: 0,
+        }
+    }
+
+    #[test]
+    fn test_syn_flood_detection() {
+        // Eşik: 5 SYN paketi = alarm (test için düşük)
+        let mut engine = RuleEngine::with_thresholds(50, 10, 10, 10, 5, 10);
+        let src = [10, 0, 0, 77];
+
+        // 4 SYN paketi → henüz alarm yok
+        for _ in 0..4 {
+            let pkt = make_syn_packet(src, 80);
+            assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
+        }
+
+        // 5. SYN paketi → alarm!
+        let pkt = make_syn_packet(src, 80);
+        let result = engine.evaluate(&pkt);
+        assert!(result.is_alarm());
+        if let EvaluationResult::Alarm(m) = result {
+            assert_eq!(m.severity, Severity::Alert);
+            assert!(m.rule_name.contains("SYN_FLOOD"));
+        }
+    }
+
+    #[test]
+    fn test_syn_ack_not_flood() {
+        // SYN+ACK paketleri SYN flood olarak sayılmamalı
+        let mut engine = RuleEngine::with_thresholds(50, 10, 10, 10, 3, 10);
+        let src = [10, 0, 0, 77];
+
+        for _ in 0..10 {
+            let pkt = make_syn_ack_packet(src, 80);
+            assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
+        }
     }
 }
