@@ -183,6 +183,41 @@ fn run_tests() {
         logs::warn(">> Test 6 Sonucu: SYN Flood tespit edilemedi (Alarm verilmedi)!");
     }
 
+    // Test 7: IP Beyaz Liste (Whitelist)
+    logs::info("--- Test 7: IP Beyaz Liste (Whitelist) ---");
+    let mut wl_engine = rules::RuleEngine::new();
+    let dns_pkt = parser::Packet {
+        src_ip: std::net::Ipv4Addr::new(8, 8, 8, 8),
+        dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 10),
+        protocol: parser::Protocol::TCP,
+        src_port: Some(53),
+        dst_port: Some(4444),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        payload_len: 0,
+    };
+    let custom_ip = std::net::Ipv4Addr::new(192, 168, 1, 222);
+    wl_engine.add_whitelist(custom_ip);
+    let custom_pkt = parser::Packet {
+        src_ip: custom_ip,
+        dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+        protocol: parser::Protocol::TCP,
+        src_port: Some(40000),
+        dst_port: Some(4444),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        payload_len: 0,
+    };
+    let dns_alarm = check_and_log(&mut wl_engine, &dns_pkt);
+    let custom_alarm = check_and_log(&mut wl_engine, &custom_pkt);
+    if !dns_alarm && !custom_alarm {
+        logs::info(">> Test 7 Sonucu: Beyaz liste testi basarili (Guvenilir IP'ler filtrelendi).");
+    } else {
+        logs::warn(">> Test 7 Sonucu: Beyaz listedeki IP yanlislikla alarm uretti!");
+    }
+
     logs::info("Testler tamamlandi.");
 }
 

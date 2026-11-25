@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -228,6 +228,20 @@ impl PortScanTracker {
     }
 }
 
+// ───────── Varsayılan IP Beyaz Listesi ─────────
+fn default_whitelist() -> HashSet<Ipv4Addr> {
+    [
+        Ipv4Addr::new(127, 0, 0, 1),       // Loopback
+        Ipv4Addr::new(8, 8, 8, 8),         // Google DNS
+        Ipv4Addr::new(8, 8, 4, 4),         // Google DNS ikincil
+        Ipv4Addr::new(1, 1, 1, 1),         // Cloudflare DNS
+        Ipv4Addr::new(1, 0, 0, 1),         // Cloudflare DNS ikincil
+        Ipv4Addr::new(255, 255, 255, 255), // Broadcast
+    ]
+    .into_iter()
+    .collect()
+}
+
 // ───────── Kural Motoru ─────────
 #[derive(Debug)]
 pub struct RuleEngine {
@@ -235,6 +249,7 @@ pub struct RuleEngine {
     syn_flood_tracker: FloodTracker,
     port_scan_tracker: PortScanTracker,
     cooldowns: HashMap<(Ipv4Addr, String), Instant>,
+    whitelist: HashSet<Ipv4Addr>,
     last_cleanup: Instant,
     pub cooldown_duration: Duration,
     cleanup_interval: Duration,
@@ -256,6 +271,7 @@ impl RuleEngine {
             syn_flood_tracker: FloodTracker::new(100, 10),
             port_scan_tracker: PortScanTracker::from_threshold(PortScanThreshold::default()),
             cooldowns: HashMap::new(),
+            whitelist: default_whitelist(),
             last_cleanup: Instant::now(),
             cooldown_duration: Duration::from_secs(30),
             cleanup_interval: Duration::from_secs(10),
@@ -283,6 +299,7 @@ impl RuleEngine {
             syn_flood_tracker: FloodTracker::new(100, 10),
             port_scan_tracker: PortScanTracker::from_threshold(threshold),
             cooldowns: HashMap::new(),
+            whitelist: default_whitelist(),
             last_cleanup: Instant::now(),
             cooldown_duration: Duration::from_secs(30),
             cleanup_interval: Duration::from_secs(10),
@@ -304,10 +321,29 @@ impl RuleEngine {
             syn_flood_tracker: FloodTracker::new(syn_threshold, syn_window),
             port_scan_tracker: PortScanTracker::new(scan_threshold, scan_window),
             cooldowns: HashMap::new(),
+            whitelist: default_whitelist(),
             last_cleanup: Instant::now(),
             cooldown_duration: Duration::from_secs(30),
             cleanup_interval: Duration::from_secs(10),
         }
+    }
+
+    /// Beyaz listeye IP ekle
+    #[allow(dead_code)]
+    pub fn add_whitelist(&mut self, ip: Ipv4Addr) {
+        self.whitelist.insert(ip);
+    }
+
+    /// Beyaz listeden IP çıkar
+    #[allow(dead_code)]
+    pub fn remove_whitelist(&mut self, ip: &Ipv4Addr) -> bool {
+        self.whitelist.remove(ip)
+    }
+
+    /// IP beyaz listede mi kontrol et
+    #[allow(dead_code)]
+    pub fn is_whitelisted(&self, ip: &Ipv4Addr) -> bool {
+        self.whitelist.contains(ip)
     }
 
     /// Süresi dolmuş kayıtları temizle (bellek şişmesini önlemek için)
@@ -330,6 +366,11 @@ impl RuleEngine {
         if now.duration_since(self.last_cleanup) >= self.cleanup_interval {
             self.cleanup_expired(now);
             self.last_cleanup = now;
+        }
+
+        // Kaynak IP beyaz listedeyse kural kontrolü yapma
+        if self.whitelist.contains(&packet.src_ip) {
+            return EvaluationResult::Clean;
         }
 
         // Kural eşleşmelerini kontrol et (kural anahtarı, RuleMatch)
@@ -698,5 +739,48 @@ mod tests {
             let pkt = make_syn_ack_packet(src, 80);
             assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
         }
+    }
+
+    // ─── Beyaz Liste Testleri ───
+
+    #[test]
+    fn test_default_whitelist_no_alarm() {
+        let mut engine = RuleEngine::with_thresholds(5, 10, 5, 10, 5, 10);
+
+        // 127.0.0.1 ve 8.8.8.8 varsayılan beyaz listede olmalı
+        assert!(engine.is_whitelisted(&Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(engine.is_whitelisted(&Ipv4Addr::new(8, 8, 8, 8)));
+
+        // Zararlı port (4444) bile beyaz listedeki IP için alarm vermemeli
+        let loopback_pkt = make_tcp_packet([127, 0, 0, 1], 4444);
+        assert_eq!(engine.evaluate(&loopback_pkt), EvaluationResult::Clean);
+
+        // Yoğun SYN paketleri de 8.8.8.8 için alarm vermemeli
+        for _ in 0..10 {
+            let dns_syn = make_syn_packet([8, 8, 8, 8], 53);
+            assert_eq!(engine.evaluate(&dns_syn), EvaluationResult::Clean);
+        }
+    }
+
+    #[test]
+    fn test_whitelist_add_and_remove() {
+        let mut engine = RuleEngine::new();
+        let ip = Ipv4Addr::new(192, 168, 1, 50);
+        let evil_pkt = make_tcp_packet([192, 168, 1, 50], 4444);
+
+        // Başlangıçta beyaz listede değil → Alarm
+        assert!(!engine.is_whitelisted(&ip));
+        assert!(engine.evaluate(&evil_pkt).is_alarm());
+
+        // Beyaz listeye ekle → Clean
+        engine.add_whitelist(ip);
+        assert!(engine.is_whitelisted(&ip));
+        assert_eq!(engine.evaluate(&evil_pkt), EvaluationResult::Clean);
+
+        // Beyaz listeden çıkar (cooldown süresi geçmiş gibi sıfırla) → tekrar Alarm
+        assert!(engine.remove_whitelist(&ip));
+        assert!(!engine.is_whitelisted(&ip));
+        engine.cooldown_duration = Duration::from_millis(0);
+        assert!(engine.evaluate(&evil_pkt).is_alarm());
     }
 }
