@@ -1,4 +1,5 @@
 mod config;
+mod ips;
 mod logs;
 mod parser;
 mod rules;

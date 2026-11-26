@@ -13,6 +13,19 @@ whitelist = [
     "255.255.255.255",
 ]
 
+# ── IPS (Engelleme) ──
+[ips]
+enabled = true
+dry_run = true              # true: sadece loglar, gercek firewall kurali eklemez
+block_duration_secs = 600   # engel suresi (saniye)
+max_blocked_ips = 10000     # en fazla bu kadar IP takip edilir
+
+# Kendi makinenizin IP'leri, ag gecidi ve DNS sunuculari asla engellenmez.
+# local_ips = ["192.168.1.10"]
+# gateway = "192.168.1.1"
+local_ips = ["192.168.1.4", "192.168.56.1"]
+dns_servers = ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"]
+
 [icmp_flood]
 threshold = 50
 window_secs = 10

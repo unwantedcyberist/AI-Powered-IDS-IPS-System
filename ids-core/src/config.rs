@@ -28,6 +28,38 @@ pub const DEFAULT_DANGEROUS_PORTS: &[(u16, &str)] = &[
     (8443, "Supheli HTTPS alternatif"),
 ];
 
+pub const DEFAULT_MAX_BLOCKED_IPS: usize = 10_000;
+
+// ───────── IPS (Engelleme) Yapılandırması ─────────
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IpsConfig {
+    pub enabled: bool,
+    pub dry_run: bool,
+    pub block_duration_secs: u64,
+    pub max_blocked_ips: usize,
+    /// Kendi makinenizin IP adresleri (asla engellenmez).
+    pub local_ips: Vec<String>,
+    /// Varsayilan ag gecidi (asla engellenmez).
+    pub gateway: Option<String>,
+    /// DNS sunuculari (asla engellenmez).
+    pub dns_servers: Vec<String>,
+}
+
+impl Default for IpsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dry_run: true,
+            block_duration_secs: 600,
+            max_blocked_ips: DEFAULT_MAX_BLOCKED_IPS,
+            local_ips: Vec::new(),
+            gateway: None,
+            dns_servers: Vec::new(),
+        }
+    }
+}
+
 // ───────── Eşik Yapılandırması ─────────
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ThresholdConfig {
@@ -52,6 +84,7 @@ pub struct IdsConfig {
     pub port_scan: ThresholdConfig,
     pub whitelist: Vec<String>,
     pub dangerous_ports: Vec<DangerousPortConfig>,
+    pub ips: IpsConfig,
 }
 
 impl Default for IdsConfig {
@@ -78,6 +111,7 @@ impl Default for IdsConfig {
                     description: desc.to_string(),
                 })
                 .collect(),
+            ips: IpsConfig::default(),
         }
     }
 }
@@ -156,19 +190,36 @@ impl IdsConfig {
         }
     }
 
-    /// Beyaz listedeki metin IP'leri `Ipv4Addr` kümesine çevir
-    pub fn parse_whitelist(&self) -> HashSet<Ipv4Addr> {
+    /// Metin IP listesini `Ipv4Addr` kümesine çevir; geçersizleri uyarıyla atla
+    fn parse_ip_list(list: &[String], label: &str) -> HashSet<Ipv4Addr> {
         let mut set = HashSet::new();
-        for ip_str in &self.whitelist {
+        for ip_str in list {
             match ip_str.trim().parse::<Ipv4Addr>() {
                 Ok(ip) => {
                     set.insert(ip);
                 }
                 Err(_) => {
-                    logs::warn(&format!("Gecersiz beyaz liste IP'si atlandi: {}", ip_str));
+                    logs::warn(&format!("Gecersiz {} IP'si atlandi: {}", label, ip_str));
                 }
             }
         }
+        set
+    }
+
+    /// Beyaz listedeki metin IP'leri `Ipv4Addr` kümesine çevir
+    pub fn parse_whitelist(&self) -> HashSet<Ipv4Addr> {
+        Self::parse_ip_list(&self.whitelist, "beyaz liste")
+    }
+
+    /// IPS'in asla engellememesi gereken IP'ler:
+    /// beyaz liste + kendi IP'ler + gateway + DNS sunuculari
+    pub fn protected_ips(&self) -> HashSet<Ipv4Addr> {
+        let mut set = self.parse_whitelist();
+        set.extend(Self::parse_ip_list(&self.ips.local_ips, "yerel"));
+        if let Some(gateway) = &self.ips.gateway {
+            set.extend(Self::parse_ip_list(std::slice::from_ref(gateway), "gateway"));
+        }
+        set.extend(Self::parse_ip_list(&self.ips.dns_servers, "DNS"));
         set
     }
 
@@ -242,5 +293,46 @@ mod tests {
     fn test_missing_file_returns_default() {
         let cfg = IdsConfig::load_or_default("olmayan_dosya_12345.toml");
         assert_eq!(cfg.cooldown_secs, 30);
+    }
+
+    #[test]
+    fn test_default_ips_config() {
+        let cfg = IdsConfig::default();
+        assert!(cfg.ips.enabled);
+        assert!(cfg.ips.dry_run);
+        assert_eq!(cfg.ips.block_duration_secs, 600);
+        assert_eq!(cfg.ips.max_blocked_ips, DEFAULT_MAX_BLOCKED_IPS);
+    }
+
+    #[test]
+    fn test_partial_ips_uses_defaults() {
+        let toml_str = r#"
+            [ips]
+            dry_run = true
+        "#;
+
+        let cfg = IdsConfig::from_toml_str(toml_str).expect("TOML parse basarisiz");
+        assert!(cfg.ips.dry_run);
+        assert_eq!(cfg.ips.block_duration_secs, 600);
+        assert_eq!(cfg.ips.max_blocked_ips, DEFAULT_MAX_BLOCKED_IPS);
+    }
+
+    #[test]
+    fn test_protected_ips_includes_local_gateway_dns() {
+        let toml_str = r#"
+            [ips]
+            local_ips = ["192.168.1.10", "gecersiz"]
+            gateway = "192.168.1.1"
+            dns_servers = ["8.8.8.8", "1.1.1.1"]
+        "#;
+
+        let cfg = IdsConfig::from_toml_str(toml_str).expect("TOML parse basarisiz");
+        let protected = cfg.protected_ips();
+        assert!(protected.contains(&Ipv4Addr::new(192, 168, 1, 10)));
+        assert!(protected.contains(&Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(protected.contains(&Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(protected.contains(&Ipv4Addr::new(1, 1, 1, 1)));
+        // Varsayilan beyaz liste de korunmali
+        assert!(protected.contains(&Ipv4Addr::new(127, 0, 0, 1)));
     }
 }
