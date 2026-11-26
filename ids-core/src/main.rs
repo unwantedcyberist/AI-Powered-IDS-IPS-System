@@ -105,7 +105,10 @@ fn main() {
 
             let cfg = config::IdsConfig::load_or_default(&cfg_path);
             let mut engine = rules::RuleEngine::from_config(&cfg);
-            sniffer::start_capture(device, &mut engine);
+            if let Err(err) = sniffer::start_capture(device, &mut engine) {
+                logs::alert(&err);
+                process::exit(1);
+            }
         }
         CliMode::Test => {
             run_tests(&cfg_path);

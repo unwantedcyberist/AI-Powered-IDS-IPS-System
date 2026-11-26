@@ -111,7 +111,7 @@ impl FloodTracker {
     /// Bir IP'den gelen olayı kaydet, eşik aşıldıysa true dön
     fn record(&mut self, ip: Ipv4Addr) -> bool {
         let now = Instant::now();
-        let timestamps = self.counts.entry(ip).or_insert_with(Vec::new);
+        let timestamps = self.counts.entry(ip).or_default();
 
         // Zaman penceresi dışındaki kayıtları temizle
         timestamps.retain(|t| now.duration_since(*t) < self.window);
@@ -191,7 +191,7 @@ impl PortScanTracker {
     /// Bir IP çiftinin hedef portunu kaydet, eşik aşıldıysa true dön
     fn record(&mut self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, dst_port: u16) -> bool {
         let now = Instant::now();
-        let entries = self.scans.entry((src_ip, dst_ip)).or_insert_with(Vec::new);
+        let entries = self.scans.entry((src_ip, dst_ip)).or_default();
 
         // Zaman penceresi dışındakileri temizle
         entries.retain(|(_, t)| now.duration_since(*t) < self.threshold.window);
@@ -353,30 +353,36 @@ impl RuleEngine {
             return EvaluationResult::Clean;
         }
 
-        // Kural eşleşmelerini kontrol et (kural anahtarı, RuleMatch)
-        let (rule_key, rule_match) = if let Some(m) = self.check_dangerous_port(packet) {
-            let port = packet.dst_port.unwrap_or(0);
-            (format!("ZARARLI_PORT:{}", port), m)
-        } else if let Some(m) = self.check_syn_flood(packet) {
-            ("SYN_FLOOD".to_string(), m)
-        } else if let Some(m) = self.check_port_scan(packet) {
-            ("PORT_SCAN".to_string(), m)
-        } else if let Some(m) = self.check_icmp_flood(packet) {
-            ("ICMP_FLOOD".to_string(), m)
-        } else {
-            return EvaluationResult::Clean;
-        };
+        // Tüm kuralları değerlendir ki zararlı port eşleşmesi sayaçları gölgelemesin
+        let dangerous = self
+            .check_dangerous_port(packet)
+            .map(|m| (format!("ZARARLI_PORT:{}", packet.dst_port.unwrap_or(0)), m));
+        let syn = self.check_syn_flood(packet).map(|m| ("SYN_FLOOD".to_string(), m));
+        let scan = self.check_port_scan(packet).map(|m| ("PORT_SCAN".to_string(), m));
+        let icmp = self.check_icmp_flood(packet).map(|m| ("ICMP_FLOOD".to_string(), m));
 
-        // Cooldown kontrolü: aynı kaynak IP ve aynı kural için
-        let cooldown_key = (packet.src_ip, rule_key);
-        if let Some(&last_time) = self.cooldowns.get(&cooldown_key) {
-            if now.duration_since(last_time) < self.cooldown_duration {
-                return EvaluationResult::Suppressed;
-            }
+        let matches: Vec<(String, RuleMatch)> = [dangerous, syn, scan, icmp]
+            .into_iter()
+            .flatten()
+            .collect();
+
+        if matches.is_empty() {
+            return EvaluationResult::Clean;
         }
 
-        self.cooldowns.insert(cooldown_key, now);
-        EvaluationResult::Alarm(rule_match)
+        // Cooldown'da olmayan ilk eşleşmeyi alarm olarak döndür; hepsi cooldown'daysa bastır
+        for (rule_key, rule_match) in matches {
+            let cooldown_key = (packet.src_ip, rule_key);
+            if let Some(&last_time) = self.cooldowns.get(&cooldown_key)
+                && now.duration_since(last_time) < self.cooldown_duration
+            {
+                continue;
+            }
+            self.cooldowns.insert(cooldown_key, now);
+            return EvaluationResult::Alarm(rule_match);
+        }
+
+        EvaluationResult::Suppressed
     }
 
     // ─── Kural 1: Zararlı Port ───
@@ -424,10 +430,10 @@ impl RuleEngine {
         }
 
         // Sadece Echo Request (Type 8) paketlerini say
-        if let Some(icmp_type) = packet.icmp_type {
-            if icmp_type != 8 {
-                return None;
-            }
+        if let Some(icmp_type) = packet.icmp_type
+            && icmp_type != 8
+        {
+            return None;
         }
 
         if self.icmp_tracker.record(packet.src_ip) {
@@ -801,5 +807,23 @@ mod tests {
         assert!(engine
             .evaluate(&make_syn_packet([192, 168, 1, 88], 80))
             .is_alarm());
+    }
+
+    #[test]
+    fn test_dangerous_port_still_tracks_syn_and_scan() {
+        let mut engine = RuleEngine::with_thresholds(50, 10, 10, 10, 3, 10);
+        let src = [10, 0, 0, 42];
+
+        // Port 4444'e gelen ilk SYN paketi zararlı port alarmı verir (cooldown'a girer),
+        // ancak SYN sayacı yine de güncellenmelidir.
+        assert!(engine.evaluate(&make_syn_packet(src, 4444)).is_alarm());
+        assert_eq!(engine.evaluate(&make_syn_packet(src, 4444)), EvaluationResult::Suppressed);
+
+        // 3. SYN paketiyle eşik aşılmalı ve SYN_FLOOD alarmı üretilmeli
+        let result = engine.evaluate(&make_syn_packet(src, 4444));
+        assert!(result.is_alarm());
+        if let EvaluationResult::Alarm(m) = result {
+            assert!(m.rule_name.contains("SYN_FLOOD"));
+        }
     }
 }

@@ -1,11 +1,23 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use pcap::{Capture, Device};
+use crate::logs;
 use crate::parser;
 use crate::rules::RuleEngine;
-use crate::logs;
 
 /// Sistemdeki tüm ağ arayüzlerini listele
 pub fn list_interfaces() {
-    let devices = Device::list().expect("Ag arayuzleri alinamadi (Npcap kurulu mu?)");
+    let devices = match Device::list() {
+        Ok(d) => d,
+        Err(e) => {
+            logs::alert(&format!(
+                "Ag arayuzleri alinamadi (Npcap kurulu mu?): {}",
+                e
+            ));
+            return;
+        }
+    };
 
     if devices.is_empty() {
         logs::warn("Hic ag arayuzu bulunamadi!");
@@ -26,13 +38,15 @@ pub fn get_interface(index: usize) -> Option<Device> {
 }
 
 /// Seçilen arayüzde paket yakalamaya başla
-pub fn start_capture(device: Device, engine: &mut RuleEngine) {
-    // Ctrl+C basıldığında temiz ve hatasız kapanması için dinleyici ekle
-    let _ = ctrlc::set_handler(|| {
-        println!();
-        logs::info("Ctrl+C algilandi. Program temiz bir sekilde kapatildi.");
-        std::process::exit(0);
-    });
+pub fn start_capture(device: Device, engine: &mut RuleEngine) -> Result<(), String> {
+    let running = Arc::new(AtomicBool::new(true));
+    let r = Arc::clone(&running);
+
+    if let Err(e) = ctrlc::set_handler(move || {
+        r.store(false, Ordering::SeqCst);
+    }) {
+        logs::warn(&format!("Ctrl+C dinleyicisi kurulamadi: {}", e));
+    }
 
     logs::info(&format!(
         "Dinleme baslatiliyor: {} ({})",
@@ -40,13 +54,15 @@ pub fn start_capture(device: Device, engine: &mut RuleEngine) {
         device.desc.as_deref().unwrap_or("?")
     ));
 
-    let mut cap = Capture::from_device(device)
-        .expect("Arayuz acilamadi")
+    let cap_inactive = Capture::from_device(device)
+        .map_err(|e| format!("Arayuz acilamadi: {}", e))?;
+
+    let mut cap = cap_inactive
         .promisc(true)          // Tüm trafiği yakala (promiscuous mode)
         .snaplen(65535)         // Maksimum paket boyutu
         .timeout(1000)          // 1 saniye okuma timeout'u
         .open()
-        .expect("Paket yakalama baslatilamadi (Yonetici olarak calistir!)");
+        .map_err(|e| format!("Paket yakalama baslatilamadi (Yonetici olarak calistir!): {}", e))?;
 
     logs::info("Paket yakalama aktif. Durdurmak icin Ctrl+C bas.");
     logs::info("─────────────────────────────────────────────────");
@@ -54,40 +70,35 @@ pub fn start_capture(device: Device, engine: &mut RuleEngine) {
     let mut packet_count: u64 = 0;
     let mut alert_count: u64 = 0;
 
-    loop {
+    while running.load(Ordering::SeqCst) {
         match cap.next_packet() {
             Ok(packet) => {
                 packet_count += 1;
 
                 // Ham veriyi parser ile çöz
-                match parser::parse_ethernet(packet.data) {
-                    Ok(parsed) => {
-                        // Çözülen paketi kural motoruna gönder
-                        if let Some(rule_match) = engine.evaluate(&parsed).alarm() {
-                            alert_count += 1;
-                            match rule_match.severity {
-                                crate::rules::Severity::Alert => {
-                                    logs::alert(&format!("{}", rule_match));
-                                }
-                                crate::rules::Severity::Warn => {
-                                    logs::warn(&format!("{}", rule_match));
-                                }
-                                crate::rules::Severity::Info => {
-                                    logs::info(&format!("{}", rule_match));
-                                }
+                if let Ok(parsed) = parser::parse_packet(packet.data) {
+                    // Çözülen paketi kural motoruna gönder
+                    if let Some(rule_match) = engine.evaluate(&parsed).alarm() {
+                        alert_count += 1;
+                        match rule_match.severity {
+                            crate::rules::Severity::Alert => {
+                                logs::alert(&format!("{}", rule_match));
+                            }
+                            crate::rules::Severity::Warn => {
+                                logs::warn(&format!("{}", rule_match));
+                            }
+                            crate::rules::Severity::Info => {
+                                logs::info(&format!("{}", rule_match));
                             }
                         }
-
-                        // Her 100 pakette durum bilgisi
-                        if packet_count % 100 == 0 {
-                            logs::info(&format!(
-                                "Durum: {} paket islendi, {} alarm uretildi",
-                                packet_count, alert_count
-                            ));
-                        }
                     }
-                    Err(_) => {
-                        // IPv4 olmayan paketleri (ARP, IPv6 vb.) sessizce atla
+
+                    // Her 100 pakette durum bilgisi
+                    if packet_count.is_multiple_of(100) {
+                        logs::info(&format!(
+                            "Durum: {} paket islendi, {} alarm uretildi",
+                            packet_count, alert_count
+                        ));
                     }
                 }
             }
@@ -101,4 +112,11 @@ pub fn start_capture(device: Device, engine: &mut RuleEngine) {
             }
         }
     }
+
+    println!();
+    logs::info(&format!(
+        "Dinleme durduruldu. Ozet: {} paket islendi, {} alarm uretildi.",
+        packet_count, alert_count
+    ));
+    Ok(())
 }

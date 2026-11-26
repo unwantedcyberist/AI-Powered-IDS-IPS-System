@@ -3,6 +3,7 @@ use std::net::Ipv4Addr;
 
 // ───────── Protokol Enum ─────────
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(clippy::upper_case_acronyms)]
 pub enum Protocol {
     TCP,
     UDP,
@@ -128,8 +129,11 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
         return Err(ParseError::InvalidIpVersion(version));
     }
 
-    // IHL (Internet Header Length) - 4 baytlık birimde
+    // IHL (Internet Header Length) - 4 baytlık birimde (en az 20 bayt)
     let ihl = (data[0] & 0x0F) as usize * 4;
+    if ihl < 20 || data.len() < ihl {
+        return Err(ParseError::TooShort("Gecersiz IPv4 IHL"));
+    }
 
     let protocol_num = data[9];
     let protocol = match protocol_num {
@@ -143,7 +147,7 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
     let src_ip = Ipv4Addr::new(data[12], data[13], data[14], data[15]);
     let dst_ip = Ipv4Addr::new(data[16], data[17], data[18], data[19]);
 
-    let transport_data = if data.len() > ihl { &data[ihl..] } else { &[] };
+    let transport_data = &data[ihl..];
 
     let (src_port, dst_port) = match protocol {
         Protocol::TCP | Protocol::UDP => parse_ports(transport_data),
@@ -160,10 +164,17 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
         _ => (None, None),
     };
 
-    let payload_len = if transport_data.len() > 4 {
-        transport_data.len() - 4
-    } else {
-        0
+    let payload_len = match protocol {
+        Protocol::TCP => {
+            if transport_data.len() >= 13 {
+                let data_offset = ((transport_data[12] >> 4) as usize * 4).max(20);
+                transport_data.len().saturating_sub(data_offset)
+            } else {
+                transport_data.len().saturating_sub(4)
+            }
+        }
+        Protocol::UDP | Protocol::ICMP => transport_data.len().saturating_sub(8),
+        Protocol::Other(_) => transport_data.len(),
     };
 
     Ok(Packet {
@@ -344,5 +355,29 @@ mod tests {
         let (icmp_type, icmp_code) = parse_icmp(&icmp_data);
         assert_eq!(icmp_type, Some(8));
         assert_eq!(icmp_code, Some(0));
+    }
+
+    #[test]
+    fn test_invalid_ihl_rejected() {
+        let mut raw = vec![0u8; 34];
+        raw[12] = 0x08;
+        raw[13] = 0x00;
+        raw[14] = 0x42; // Version=4, IHL=2 (8 bayt < 20 bayt, gecersiz)
+        assert!(parse_packet(&raw).is_err());
+    }
+
+    #[test]
+    fn test_udp_payload_len() {
+        let mut raw = vec![0u8; 14 + 20 + 8 + 5];
+        raw[12] = 0x08;
+        raw[13] = 0x00;
+        raw[14] = 0x45; // IPv4 IHL=5
+        raw[23] = 17; // UDP
+        raw[34..36].copy_from_slice(&5353u16.to_be_bytes());
+        raw[36..38].copy_from_slice(&53u16.to_be_bytes());
+
+        let pkt = parse_packet(&raw).expect("UDP parse basarisiz");
+        assert_eq!(pkt.protocol, Protocol::UDP);
+        assert_eq!(pkt.payload_len, 5);
     }
 }
