@@ -1,9 +1,79 @@
+mod config;
 mod logs;
 mod parser;
 mod rules;
 mod sniffer;
 
 use std::env;
+use std::process;
+
+struct CliOptions {
+    mode: CliMode,
+    config_path: Option<String>,
+}
+
+enum CliMode {
+    List,
+    Interface(usize),
+    Test,
+    Help,
+}
+
+fn parse_args(args: &[String]) -> Result<CliOptions, String> {
+    let mut mode: Option<CliMode> = None;
+    let mut config_path: Option<String> = None;
+    let mut i = 1;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--list" | "-l" => mode = Some(CliMode::List),
+            "--test" | "-t" => mode = Some(CliMode::Test),
+            "--help" | "-h" => mode = Some(CliMode::Help),
+            "--interface" | "-i" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Kullanim: ids_core -i <arayuz_numarasi>".to_string())?;
+                let idx = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("Gecersiz arayuz numarasi: {}", val))?;
+                mode = Some(CliMode::Interface(idx));
+                i += 1;
+            }
+            "--config" | "-c" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Kullanim: ids_core -c <config_dosyasi>".to_string())?;
+                config_path = Some(val.clone());
+                i += 1;
+            }
+            other => {
+                return Err(format!("Bilinmeyen arguman: {}", other));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliOptions {
+        mode: mode.unwrap_or(CliMode::Help),
+        config_path,
+    })
+}
+
+fn print_help() {
+    println!();
+    println!("IDS - Ag Saldiri Tespit Sistemi");
+    println!("================================");
+    println!();
+    println!("Kullanim:");
+    println!("  cargo run -- --list                    Ag arayuzlerini listele");
+    println!("  cargo run -- -i <arayuz_no>            Belirtilen arayuzde dinle");
+    println!("  cargo run -- -i <no> -c <config.toml>  Ozel yapilandirma ile dinle");
+    println!("  cargo run -- --test                    Sahte paketlerle test et");
+    println!();
+    println!("Veya dogrudan exe ile:");
+    println!("  .\\target\\debug\\ids_core.exe -i 3");
+    println!();
+}
 
 fn main() {
     logs::info("========================================");
@@ -11,51 +81,40 @@ fn main() {
     logs::info("========================================");
 
     let args: Vec<String> = env::args().collect();
-
-    match args.get(1).map(|s| s.as_str()) {
-        // Arayüzleri listele
-        Some("--list") | Some("-l") => {
-            sniffer::list_interfaces();
+    let opts = match parse_args(&args) {
+        Ok(o) => o,
+        Err(err) => {
+            logs::warn(&err);
+            print_help();
+            process::exit(1);
         }
+    };
 
-        // Belirtilen arayüzde dinleme başlat
-        Some("--interface") | Some("-i") => {
-            let index: usize = args
-                .get(2)
-                .and_then(|s| s.parse().ok())
-                .expect("Kullanim: ids_core -i <arayuz_numarasi>\nOnce 'ids_core --list' ile arayuzleri listele.");
+    let cfg_path = config::IdsConfig::resolve_path(opts.config_path.as_deref());
 
-            let device = sniffer::get_interface(index)
-                .expect("Gecersiz arayuz numarasi! Once --list ile kontrol et.");
+    match opts.mode {
+        CliMode::List => sniffer::list_interfaces(),
+        CliMode::Interface(index) => {
+            let Some(device) = sniffer::get_interface(index) else {
+                logs::warn(&format!(
+                    "Gecersiz arayuz numarasi ({})! Once --list ile kontrol et.",
+                    index
+                ));
+                process::exit(1);
+            };
 
-            let mut engine = rules::RuleEngine::new();
+            let cfg = config::IdsConfig::load_or_default(&cfg_path);
+            let mut engine = rules::RuleEngine::from_config(&cfg);
             sniffer::start_capture(device, &mut engine);
         }
-
-        // Test modu (sahte paketlerle)
-        Some("--test") | Some("-t") => {
-            run_tests();
+        CliMode::Test => {
+            run_tests(&cfg_path);
         }
-
-        // Yardım
-        _ => {
-            println!();
-            println!("IDS - Ag Saldiri Tespit Sistemi");
-            println!("================================");
-            println!();
-            println!("Kullanim:");
-            println!("  cargo run -- --list              Ag arayuzlerini listele");
-            println!("  cargo run -- -i <arayuz_no>      Belirtilen arayuzde dinle");
-            println!("  cargo run -- --test              Sahte paketlerle test et");
-            println!();
-            println!("Veya doğrudan exe ile:");
-            println!("  .\\target\\debug\\ids_core.exe -i 3");
-            println!();
-        }
+        CliMode::Help => print_help(),
     }
 }
 
-fn run_tests() {
+fn run_tests(cfg_path: &std::path::Path) {
     logs::info("Test modu baslatiliyor...");
 
     let mut engine = rules::RuleEngine::new();
@@ -216,6 +275,27 @@ fn run_tests() {
         logs::info(">> Test 7 Sonucu: Beyaz liste testi basarili (Guvenilir IP'ler filtrelendi).");
     } else {
         logs::warn(">> Test 7 Sonucu: Beyaz listedeki IP yanlislikla alarm uretti!");
+    }
+
+    // Test 8: Yapılandırma Dosyası (config.toml / IdsConfig)
+    logs::info("--- Test 8: Yapilandirma (config.toml) ---");
+    let cfg = config::IdsConfig::load_or_default(cfg_path);
+    let mut cfg_engine = rules::RuleEngine::from_config(&cfg);
+    let cfg_test_pkt = parser::Packet {
+        src_ip: std::net::Ipv4Addr::new(10, 0, 0, 99),
+        dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+        protocol: parser::Protocol::TCP,
+        src_port: Some(41234),
+        dst_port: Some(31337),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        payload_len: 0,
+    };
+    if check_and_log(&mut cfg_engine, &cfg_test_pkt) {
+        logs::alert(">> Test 8 Sonucu: config.toml ile yapilandirma basarili (Alarm verildi).");
+    } else {
+        logs::warn(">> Test 8 Sonucu: config.toml yapilandirmasi beklenen alarmi vermedi!");
     }
 
     logs::info("Testler tamamlandi.");

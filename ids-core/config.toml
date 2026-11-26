@@ -1,0 +1,55 @@
+# IDS/IPS Yapilandirma Dosyasi
+
+# Ayni IP ve kural icin tekrar alarm vermeden once beklenecek sure (saniye)
+cooldown_secs = 30
+
+# Guvenilir IP adresleri (bu adreslerden gelen trafik alarm uretmez)
+whitelist = [
+    "127.0.0.1",
+    "8.8.8.8",
+    "8.8.4.4",
+    "1.1.1.1",
+    "1.0.0.1",
+    "255.255.255.255",
+]
+
+[icmp_flood]
+threshold = 50
+window_secs = 10
+
+[syn_flood]
+threshold = 100
+window_secs = 10
+
+[port_scan]
+threshold = 10
+window_secs = 10
+
+# Bilinen zararli veya supheli hedef portlar
+[[dangerous_ports]]
+port = 4444
+description = "Metasploit varsayilan port"
+
+[[dangerous_ports]]
+port = 31337
+description = "Back Orifice trojan"
+
+[[dangerous_ports]]
+port = 5555
+description = "Android ADB uzaktan erisim"
+
+[[dangerous_ports]]
+port = 1337
+description = "Yaygin hackleme portu"
+
+[[dangerous_ports]]
+port = 12345
+description = "NetBus trojan"
+
+[[dangerous_ports]]
+port = 6667
+description = "IRC botnet C2 kanali"
+
+[[dangerous_ports]]
+port = 8443
+description = "Supheli HTTPS alternatif"

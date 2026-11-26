@@ -3,6 +3,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use crate::config::IdsConfig;
 use crate::parser::{Packet, Protocol};
 
 // ───────── Önem Seviyesi ─────────
@@ -89,17 +90,6 @@ impl EvaluationResult {
         }
     }
 }
-
-// ───────── Bilinen Zararlı Portlar ─────────
-const DANGEROUS_PORTS: &[(u16, &str)] = &[
-    (4444, "Metasploit varsayilan port"),
-    (31337, "Back Orifice trojan"),
-    (5555, "Android ADB uzaktan erisim"),
-    (1337, "Yaygin hackleme portu"),
-    (12345, "NetBus trojan"),
-    (6667, "IRC botnet C2 kanali"),
-    (8443, "Supheli HTTPS alternatif"),
-];
 
 // ───────── IP Bazlı Sayaç (Flood Tespiti) ─────────
 #[derive(Debug)]
@@ -228,20 +218,6 @@ impl PortScanTracker {
     }
 }
 
-// ───────── Varsayılan IP Beyaz Listesi ─────────
-fn default_whitelist() -> HashSet<Ipv4Addr> {
-    [
-        Ipv4Addr::new(127, 0, 0, 1),       // Loopback
-        Ipv4Addr::new(8, 8, 8, 8),         // Google DNS
-        Ipv4Addr::new(8, 8, 4, 4),         // Google DNS ikincil
-        Ipv4Addr::new(1, 1, 1, 1),         // Cloudflare DNS
-        Ipv4Addr::new(1, 0, 0, 1),         // Cloudflare DNS ikincil
-        Ipv4Addr::new(255, 255, 255, 255), // Broadcast
-    ]
-    .into_iter()
-    .collect()
-}
-
 // ───────── Kural Motoru ─────────
 #[derive(Debug)]
 pub struct RuleEngine {
@@ -250,6 +226,7 @@ pub struct RuleEngine {
     port_scan_tracker: PortScanTracker,
     cooldowns: HashMap<(Ipv4Addr, String), Instant>,
     whitelist: HashSet<Ipv4Addr>,
+    dangerous_ports: Vec<(u16, String)>,
     last_cleanup: Instant,
     pub cooldown_duration: Duration,
     cleanup_interval: Duration,
@@ -266,14 +243,29 @@ impl RuleEngine {
     /// - ICMP flood: 10 saniyede 50 ping → alert
     /// - Port scan: 10 saniyede 10 farklı port → alert
     pub fn new() -> Self {
+        Self::from_config(&IdsConfig::default())
+    }
+
+    /// Yapılandırma nesnesinden kural motoru oluştur
+    pub fn from_config(config: &IdsConfig) -> Self {
         Self {
-            icmp_tracker: FloodTracker::new(50, 10),
-            syn_flood_tracker: FloodTracker::new(100, 10),
-            port_scan_tracker: PortScanTracker::from_threshold(PortScanThreshold::default()),
+            icmp_tracker: FloodTracker::new(
+                config.icmp_flood.threshold,
+                config.icmp_flood.window_secs,
+            ),
+            syn_flood_tracker: FloodTracker::new(
+                config.syn_flood.threshold,
+                config.syn_flood.window_secs,
+            ),
+            port_scan_tracker: PortScanTracker::new(
+                config.port_scan.threshold,
+                config.port_scan.window_secs,
+            ),
             cooldowns: HashMap::new(),
-            whitelist: default_whitelist(),
+            whitelist: config.parse_whitelist(),
+            dangerous_ports: config.dangerous_port_pairs(),
             last_cleanup: Instant::now(),
-            cooldown_duration: Duration::from_secs(30),
+            cooldown_duration: Duration::from_secs(config.cooldown_secs),
             cleanup_interval: Duration::from_secs(10),
         }
     }
@@ -294,16 +286,9 @@ impl RuleEngine {
     /// Özel port tarama eşiği ile kural motoru oluştur
     #[allow(dead_code)]
     pub fn with_port_scan_threshold(threshold: PortScanThreshold) -> Self {
-        Self {
-            icmp_tracker: FloodTracker::new(50, 10),
-            syn_flood_tracker: FloodTracker::new(100, 10),
-            port_scan_tracker: PortScanTracker::from_threshold(threshold),
-            cooldowns: HashMap::new(),
-            whitelist: default_whitelist(),
-            last_cleanup: Instant::now(),
-            cooldown_duration: Duration::from_secs(30),
-            cleanup_interval: Duration::from_secs(10),
-        }
+        let mut engine = Self::new();
+        engine.port_scan_tracker = PortScanTracker::from_threshold(threshold);
+        engine
     }
 
     /// Özel eşiklerle oluştur (test için kullanışlı)
@@ -316,16 +301,11 @@ impl RuleEngine {
         syn_threshold: usize,
         syn_window: u64,
     ) -> Self {
-        Self {
-            icmp_tracker: FloodTracker::new(icmp_threshold, icmp_window),
-            syn_flood_tracker: FloodTracker::new(syn_threshold, syn_window),
-            port_scan_tracker: PortScanTracker::new(scan_threshold, scan_window),
-            cooldowns: HashMap::new(),
-            whitelist: default_whitelist(),
-            last_cleanup: Instant::now(),
-            cooldown_duration: Duration::from_secs(30),
-            cleanup_interval: Duration::from_secs(10),
-        }
+        let mut engine = Self::new();
+        engine.icmp_tracker = FloodTracker::new(icmp_threshold, icmp_window);
+        engine.syn_flood_tracker = FloodTracker::new(syn_threshold, syn_window);
+        engine.port_scan_tracker = PortScanTracker::new(scan_threshold, scan_window);
+        engine
     }
 
     /// Beyaz listeye IP ekle
@@ -403,8 +383,8 @@ impl RuleEngine {
     fn check_dangerous_port(&self, packet: &Packet) -> Option<RuleMatch> {
         let dst_port = packet.dst_port?;
 
-        for &(port, description) in DANGEROUS_PORTS {
-            if dst_port == port {
+        for (port, description) in &self.dangerous_ports {
+            if dst_port == *port {
                 return Some(RuleMatch {
                     rule_name: format!("ZARARLI_PORT: {} (port {})", description, port),
                     severity: Severity::Alert,
@@ -490,6 +470,7 @@ impl RuleEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_DANGEROUS_PORTS;
     use crate::parser::TcpFlags;
 
     fn make_tcp_packet(src_ip: [u8; 4], dst_port: u16) -> Packet {
@@ -608,7 +589,7 @@ mod tests {
     #[test]
     fn test_all_dangerous_ports() {
         let mut engine = RuleEngine::new();
-        for &(port, _) in DANGEROUS_PORTS {
+        for &(port, _) in DEFAULT_DANGEROUS_PORTS {
             let pkt = make_tcp_packet([172, 16, 0, 1], port);
             let result = engine.evaluate(&pkt);
             assert!(result.is_alarm(), "Port {} tespiti basarisiz!", port);
@@ -782,5 +763,43 @@ mod tests {
         assert!(!engine.is_whitelisted(&ip));
         engine.cooldown_duration = Duration::from_millis(0);
         assert!(engine.evaluate(&evil_pkt).is_alarm());
+    }
+
+    #[test]
+    fn test_rule_engine_from_config() {
+        let toml_str = r#"
+            cooldown_secs = 60
+            whitelist = ["10.10.10.10"]
+
+            [syn_flood]
+            threshold = 3
+            window_secs = 10
+
+            [[dangerous_ports]]
+            port = 7777
+            description = "Ozel test zararli portu"
+        "#;
+
+        let cfg = IdsConfig::from_toml_str(toml_str).expect("Config parse hatasi");
+        let mut engine = RuleEngine::from_config(&cfg);
+
+        // Özel zararlı port 7777 tespit edilmeli
+        let custom_evil = make_tcp_packet([192, 168, 1, 50], 7777);
+        assert!(engine.evaluate(&custom_evil).is_alarm());
+
+        // Özel beyaz liste IP'si 10.10.10.10 filtrelenmeli
+        let wl_pkt = make_tcp_packet([10, 10, 10, 10], 7777);
+        assert_eq!(engine.evaluate(&wl_pkt), EvaluationResult::Clean);
+
+        // Özel SYN eşiği (3) çalışmalı
+        for _ in 0..2 {
+            assert_eq!(
+                engine.evaluate(&make_syn_packet([192, 168, 1, 88], 80)),
+                EvaluationResult::Clean
+            );
+        }
+        assert!(engine
+            .evaluate(&make_syn_packet([192, 168, 1, 88], 80))
+            .is_alarm());
     }
 }
