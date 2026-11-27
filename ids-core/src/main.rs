@@ -1,3 +1,4 @@
+mod cidr;
 mod config;
 mod ips;
 mod logs;
@@ -357,6 +358,70 @@ fn run_tests(cfg_path: &std::path::Path) {
                 blocked_ok, protected_ok, expired_ok
             ));
         }
+    }
+
+    // Test 10: Yapilandirma dogrulama (threshold/window > 0)
+    logs::info("--- Test 10: Yapilandirma dogrulama ---");
+    let mut invalid_cfg = config::IdsConfig::from_toml_str(
+        r#"
+            [icmp_flood]
+            threshold = 0
+            window_secs = 0
+
+            [syn_flood]
+            threshold = 120
+            window_secs = 0
+        "#,
+    )
+    .expect("Test TOML parse hatasi");
+    let warnings = invalid_cfg.validate();
+    let validation_ok = warnings.len() == 2
+        && invalid_cfg.icmp_flood == config::IdsConfig::default().icmp_flood
+        && invalid_cfg.syn_flood.threshold == 120
+        && invalid_cfg.syn_flood.window_secs == 10;
+    if validation_ok {
+        logs::alert(">> Test 10 Sonucu: Gecersiz esikler varsayilana cekildi (2 uyari).");
+    } else {
+        logs::warn(&format!(
+            ">> Test 10 Sonucu: Dogrulama beklenen sekilde duzeltmedi (uyari={})",
+            warnings.len()
+        ));
+    }
+
+    // Test 11: CIDR beyaz liste
+    logs::info("--- Test 11: CIDR beyaz liste ---");
+    let cidr_cfg = config::IdsConfig::from_toml_str(
+        r#"whitelist = ["203.0.113.0/24", "gecersiz/40"]"#,
+    )
+    .expect("Test TOML parse hatasi");
+    let mut cidr_engine = rules::RuleEngine::from_config(&cidr_cfg);
+    let inside_pkt = parser::Packet {
+        src_ip: std::net::Ipv4Addr::new(203, 0, 113, 55),
+        dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+        protocol: parser::Protocol::TCP,
+        src_port: Some(41000),
+        dst_port: Some(4444),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        payload_len: 0,
+    };
+    let outside_pkt = parser::Packet {
+        src_ip: std::net::Ipv4Addr::new(203, 0, 114, 55),
+        ..inside_pkt.clone()
+    };
+    let inside_clean = matches!(
+        cidr_engine.evaluate(&inside_pkt),
+        rules::EvaluationResult::Clean
+    );
+    let outside_alarm = cidr_engine.evaluate(&outside_pkt).is_alarm();
+    if inside_clean && outside_alarm {
+        logs::alert(">> Test 11 Sonucu: CIDR beyaz liste basarili (blok icindeki IP filtrelendi).");
+    } else {
+        logs::warn(&format!(
+            ">> Test 11 Sonucu: CIDR beyaz liste basarisiz (ic_temiz={}, dis_alarm={})",
+            inside_clean, outside_alarm
+        ));
     }
 
     logs::info("Testler tamamlandi.");

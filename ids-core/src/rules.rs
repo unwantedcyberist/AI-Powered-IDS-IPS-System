@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use crate::cidr::IpMatcher;
 use crate::config::IdsConfig;
 use crate::parser::{Packet, Protocol};
 
@@ -225,7 +226,7 @@ pub struct RuleEngine {
     syn_flood_tracker: FloodTracker,
     port_scan_tracker: PortScanTracker,
     cooldowns: HashMap<(Ipv4Addr, String), Instant>,
-    whitelist: HashSet<Ipv4Addr>,
+    whitelist: IpMatcher,
     dangerous_ports: Vec<(u16, String)>,
     last_cleanup: Instant,
     pub cooldown_duration: Duration,
@@ -314,13 +315,13 @@ impl RuleEngine {
         self.whitelist.insert(ip);
     }
 
-    /// Beyaz listeden IP çıkar
+    /// Beyaz listeden tam IP çıkar (CIDR blokları etkilenmez)
     #[allow(dead_code)]
     pub fn remove_whitelist(&mut self, ip: &Ipv4Addr) -> bool {
         self.whitelist.remove(ip)
     }
 
-    /// IP beyaz listede mi kontrol et
+    /// IP beyaz listede mi kontrol et (tam IP veya CIDR)
     #[allow(dead_code)]
     pub fn is_whitelisted(&self, ip: &Ipv4Addr) -> bool {
         self.whitelist.contains(ip)

@@ -1,11 +1,10 @@
-use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cidr::IpMatcher;
 use crate::logs;
 
 // ───────── Varsayılan Sabitler (Tek Kaynak) ─────────
@@ -65,6 +64,13 @@ impl Default for IpsConfig {
 pub struct ThresholdConfig {
     pub threshold: usize,
     pub window_secs: u64,
+}
+
+impl ThresholdConfig {
+    /// Eşik ve pencere sıfırdan büyük olmalı; aksi halde tespit çalışmaz.
+    pub fn is_valid(&self) -> bool {
+        self.threshold > 0 && self.window_secs > 0
+    }
 }
 
 // ───────── Zararlı Port Tanımı ─────────
@@ -163,7 +169,10 @@ impl IdsConfig {
 
         match fs::read_to_string(path_ref) {
             Ok(content) => match Self::from_toml_str(&content) {
-                Ok(cfg) => {
+                Ok(mut cfg) => {
+                    for warning in cfg.validate() {
+                        logs::warn(&warning);
+                    }
                     logs::info(&format!(
                         "Yapilandirma yuklendi: {}",
                         path_ref.display()
@@ -190,37 +199,85 @@ impl IdsConfig {
         }
     }
 
-    /// Metin IP listesini `Ipv4Addr` kümesine çevir; geçersizleri uyarıyla atla
-    fn parse_ip_list(list: &[String], label: &str) -> HashSet<Ipv4Addr> {
-        let mut set = HashSet::new();
-        for ip_str in list {
-            match ip_str.trim().parse::<Ipv4Addr>() {
-                Ok(ip) => {
-                    set.insert(ip);
-                }
-                Err(_) => {
-                    logs::warn(&format!("Gecersiz {} IP'si atlandi: {}", label, ip_str));
-                }
-            }
-        }
-        set
+    /// Eşik değerlerini doğrula; sıfır olanları varsayılanla değiştir.
+    /// Dönen liste kullanıcıya gösterilecek uyarılardır.
+    pub fn validate(&mut self) -> Vec<String> {
+        let defaults = IdsConfig::default();
+        let mut warnings = Vec::new();
+
+        Self::fix_threshold(
+            &mut self.icmp_flood,
+            &defaults.icmp_flood,
+            "icmp_flood",
+            &mut warnings,
+        );
+        Self::fix_threshold(
+            &mut self.syn_flood,
+            &defaults.syn_flood,
+            "syn_flood",
+            &mut warnings,
+        );
+        Self::fix_threshold(
+            &mut self.port_scan,
+            &defaults.port_scan,
+            "port_scan",
+            &mut warnings,
+        );
+
+        warnings
     }
 
-    /// Beyaz listedeki metin IP'leri `Ipv4Addr` kümesine çevir
-    pub fn parse_whitelist(&self) -> HashSet<Ipv4Addr> {
-        Self::parse_ip_list(&self.whitelist, "beyaz liste")
+    /// Sıfır olan alanları tek tek varsayılana çek (geçerli alanlar korunur).
+    fn fix_threshold(
+        current: &mut ThresholdConfig,
+        default: &ThresholdConfig,
+        name: &str,
+        warnings: &mut Vec<String>,
+    ) {
+        if current.is_valid() {
+            return;
+        }
+
+        let mut fixed = Vec::new();
+
+        if current.threshold == 0 {
+            current.threshold = default.threshold;
+            fixed.push("threshold");
+        }
+        if current.window_secs == 0 {
+            current.window_secs = default.window_secs;
+            fixed.push("window_secs");
+        }
+
+        if !fixed.is_empty() {
+            warnings.push(format!(
+                "{}: {} sifir olamaz; varsayilan deger kullanildi (threshold={}, window_secs={})",
+                name,
+                fixed.join(", "),
+                current.threshold,
+                current.window_secs
+            ));
+        }
+    }
+
+    /// Beyaz listedeki metin girdilerini (IP ve CIDR) eşleştiriciye çevir
+    pub fn parse_whitelist(&self) -> IpMatcher {
+        IpMatcher::parse_all(&self.whitelist, "beyaz liste")
     }
 
     /// IPS'in asla engellememesi gereken IP'ler:
-    /// beyaz liste + kendi IP'ler + gateway + DNS sunuculari
-    pub fn protected_ips(&self) -> HashSet<Ipv4Addr> {
-        let mut set = self.parse_whitelist();
-        set.extend(Self::parse_ip_list(&self.ips.local_ips, "yerel"));
+    /// beyaz liste + kendi IP'ler + gateway + DNS sunucuları (CIDR destekli)
+    pub fn protected_ips(&self) -> IpMatcher {
+        let mut matcher = self.parse_whitelist();
+        matcher.merge(&IpMatcher::parse_all(&self.ips.local_ips, "yerel"));
         if let Some(gateway) = &self.ips.gateway {
-            set.extend(Self::parse_ip_list(std::slice::from_ref(gateway), "gateway"));
+            matcher.merge(&IpMatcher::parse_all(
+                std::slice::from_ref(gateway),
+                "gateway",
+            ));
         }
-        set.extend(Self::parse_ip_list(&self.ips.dns_servers, "DNS"));
-        set
+        matcher.merge(&IpMatcher::parse_all(&self.ips.dns_servers, "DNS"));
+        matcher
     }
 
     /// Zararlı portları `(u16, String)` listesi olarak döndür
@@ -236,6 +293,7 @@ impl IdsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn test_default_config_values() {
@@ -334,5 +392,45 @@ mod tests {
         assert!(protected.contains(&Ipv4Addr::new(1, 1, 1, 1)));
         // Varsayilan beyaz liste de korunmali
         assert!(protected.contains(&Ipv4Addr::new(127, 0, 0, 1)));
+    }
+
+    #[test]
+    fn test_validate_fixes_zero_thresholds() {
+        let mut cfg = IdsConfig::from_toml_str(
+            r#"
+                [icmp_flood]
+                threshold = 0
+                window_secs = 0
+
+                [syn_flood]
+                threshold = 120
+                window_secs = 0
+            "#,
+        )
+        .expect("TOML parse basarisiz");
+
+        let warnings = cfg.validate();
+
+        // Birer uyari: icmp_flood (iki alan), syn_flood (window)
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(cfg.icmp_flood, IdsConfig::default().icmp_flood);
+        // Gecerli alan korunmali
+        assert_eq!(cfg.syn_flood.threshold, 120);
+        assert_eq!(cfg.syn_flood.window_secs, 10);
+        assert!(cfg.syn_flood.is_valid());
+    }
+
+    #[test]
+    fn test_cidr_whitelist_matches_subnet() {
+        let cfg = IdsConfig::from_toml_str(
+            r#"whitelist = ["192.168.1.0/24", "10.0.0.5", "bozuk/40"]"#,
+        )
+        .expect("TOML parse basarisiz");
+
+        let wl = cfg.parse_whitelist();
+        assert_eq!(wl.len(), 2);
+        assert!(wl.contains(&Ipv4Addr::new(192, 168, 1, 77)));
+        assert!(wl.contains(&Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(!wl.contains(&Ipv4Addr::new(192, 168, 2, 1)));
     }
 }

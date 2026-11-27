@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use crate::cidr::IpMatcher;
 use crate::config::IdsConfig;
 use crate::logs;
 use crate::parser::Packet;
@@ -40,7 +41,7 @@ pub struct IpsEngine {
     block_duration: Duration,
     max_blocked: usize,
     blocked: HashMap<Ipv4Addr, BlockRecord>,
-    protected: HashSet<Ipv4Addr>,
+    protected: IpMatcher,
 }
 
 impl IpsEngine {
@@ -74,7 +75,7 @@ impl IpsEngine {
         self.blocked.contains_key(ip)
     }
 
-    /// IP korumali mi (beyaz liste, kendi IP, gateway, DNS, ozel adresler)?
+    /// IP korumali mi (beyaz liste/CIDR, kendi IP, gateway, DNS, ozel adresler)?
     pub fn is_protected(&self, ip: &Ipv4Addr) -> bool {
         self.protected.contains(ip)
             || ip.is_loopback()
