@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -21,15 +22,32 @@ use crate::parser::Packet;
 pub struct BlockRecord {
     pub ip: Ipv4Addr,
     pub reason: String,
-    pub blocked_at: Instant,
     pub expires_at: Instant,
     pub dry_run: bool,
 }
 
 impl BlockRecord {
-    /// Engel suresinin bitmesine kalan saniye.
+    /// Engel suresinin bitmesine kalan saniye (yukari yuvarlanir).
     pub fn remaining_secs(&self, now: Instant) -> u64 {
-        self.expires_at.saturating_duration_since(now).as_secs()
+        let remaining = self.expires_at.saturating_duration_since(now);
+        let secs = remaining.as_secs();
+        if remaining.subsec_nanos() > 0 {
+            secs + 1
+        } else {
+            secs
+        }
+    }
+}
+
+impl fmt::Display for BlockRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} - {} - kalan {} sn",
+            self.ip,
+            self.reason,
+            self.remaining_secs(Instant::now())
+        )
     }
 }
 
@@ -123,25 +141,14 @@ impl IpsEngine {
         let record = BlockRecord {
             ip,
             reason: reason.to_string(),
-            blocked_at: now,
             expires_at: now + self.block_duration,
             dry_run: self.dry_run,
         };
 
         if self.dry_run {
-            logs::warn(&format!(
-                "ENGEL (dry-run): {} - {} - {} sn",
-                ip,
-                reason,
-                self.block_duration.as_secs()
-            ));
+            logs::warn(&format!("ENGEL (dry-run): {}", record));
         } else {
-            logs::warn(&format!(
-                "ENGEL: {} - {} - {} sn",
-                ip,
-                reason,
-                self.block_duration.as_secs()
-            ));
+            logs::warn(&format!("ENGEL: {}", record));
         }
 
         self.blocked.insert(ip, record.clone());
@@ -160,11 +167,12 @@ impl IpsEngine {
             .collect();
 
         for ip in &expired {
-            self.blocked.remove(ip);
-            logs::info(&format!(
-                "Engel suresi doldu (dry-run={}): {}",
-                self.dry_run, ip
-            ));
+            if let Some(record) = self.blocked.remove(ip) {
+                logs::info(&format!(
+                    "Engel suresi doldu (dry-run={}): {}",
+                    record.dry_run, record
+                ));
+            }
         }
 
         expired

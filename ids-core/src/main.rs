@@ -390,10 +390,14 @@ fn run_tests(cfg_path: &std::path::Path) {
 
     // Test 11: CIDR beyaz liste
     logs::info("--- Test 11: CIDR beyaz liste ---");
-    let cidr_cfg = config::IdsConfig::from_toml_str(
+    let mut cidr_cfg = config::IdsConfig::from_toml_str(
         r#"whitelist = ["203.0.113.0/24", "gecersiz/40"]"#,
     )
     .expect("Test TOML parse hatasi");
+    // Gecersiz girdi uyarisi tek noktadan raporlanir
+    for warning in cidr_cfg.validate() {
+        logs::warn(&warning);
+    }
     let mut cidr_engine = rules::RuleEngine::from_config(&cidr_cfg);
     let inside_pkt = parser::Packet {
         src_ip: std::net::Ipv4Addr::new(203, 0, 113, 55),

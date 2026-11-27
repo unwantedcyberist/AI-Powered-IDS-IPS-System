@@ -1,10 +1,11 @@
 use std::env;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cidr::IpMatcher;
+use crate::cidr::{IpMatcher, Ipv4Cidr};
 use crate::logs;
 
 // ───────── Varsayılan Sabitler (Tek Kaynak) ─────────
@@ -224,7 +225,52 @@ impl IdsConfig {
             &mut warnings,
         );
 
+        // IP / CIDR listelerini tek noktadan dogrula (motorlar sessizce atlar)
+        Self::check_ip_entries(&self.whitelist, "beyaz liste", &mut warnings);
+        Self::check_ip_entries(&self.ips.local_ips, "yerel", &mut warnings);
+        if let Some(gateway) = &self.ips.gateway {
+            Self::check_ip_entries(std::slice::from_ref(gateway), "gateway", &mut warnings);
+        }
+        Self::check_ip_entries(&self.ips.dns_servers, "DNS", &mut warnings);
+
+        // IPS degerleri
+        if self.ips.max_blocked_ips == 0 {
+            self.ips.max_blocked_ips = DEFAULT_MAX_BLOCKED_IPS;
+            warnings.push(format!(
+                "ips: max_blocked_ips 0 olamaz; varsayilan {} kullanildi",
+                DEFAULT_MAX_BLOCKED_IPS
+            ));
+        }
+        if self.ips.enabled && self.ips.block_duration_secs == 0 {
+            warnings.push(
+                "ips: block_duration_secs 0; engeller aninda duser (dry-run olsa bile)".to_string(),
+            );
+        }
+
         warnings
+    }
+
+    /// IP/CIDR listesindeki gecersiz girdileri uyari olarak topla.
+    fn check_ip_entries(entries: &[String], label: &str, warnings: &mut Vec<String>) {
+        for entry in entries {
+            let entry = entry.trim();
+
+            if entry.contains('/') {
+                match Ipv4Cidr::parse(entry) {
+                    Ok(cidr) if cidr.covers_all() => warnings.push(format!(
+                        "{}: /0 tum IPv4 trafigini kapsar ({})",
+                        label, cidr
+                    )),
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!(
+                        "{}: gecersiz girdi atlandi: {}",
+                        label, e
+                    )),
+                }
+            } else if entry.parse::<Ipv4Addr>().is_err() {
+                warnings.push(format!("{}: gecersiz IP atlandi: {}", label, entry));
+            }
+        }
     }
 
     /// Sıfır olan alanları tek tek varsayılana çek (geçerli alanlar korunur).
@@ -262,21 +308,18 @@ impl IdsConfig {
 
     /// Beyaz listedeki metin girdilerini (IP ve CIDR) eşleştiriciye çevir
     pub fn parse_whitelist(&self) -> IpMatcher {
-        IpMatcher::parse_all(&self.whitelist, "beyaz liste")
+        IpMatcher::parse_all(&self.whitelist)
     }
 
     /// IPS'in asla engellememesi gereken IP'ler:
     /// beyaz liste + kendi IP'ler + gateway + DNS sunucuları (CIDR destekli)
     pub fn protected_ips(&self) -> IpMatcher {
         let mut matcher = self.parse_whitelist();
-        matcher.merge(&IpMatcher::parse_all(&self.ips.local_ips, "yerel"));
+        matcher.merge(&IpMatcher::parse_all(&self.ips.local_ips));
         if let Some(gateway) = &self.ips.gateway {
-            matcher.merge(&IpMatcher::parse_all(
-                std::slice::from_ref(gateway),
-                "gateway",
-            ));
+            matcher.merge(&IpMatcher::parse_all(std::slice::from_ref(gateway)));
         }
-        matcher.merge(&IpMatcher::parse_all(&self.ips.dns_servers, "DNS"));
+        matcher.merge(&IpMatcher::parse_all(&self.ips.dns_servers));
         matcher
     }
 
@@ -293,7 +336,6 @@ impl IdsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     #[test]
     fn test_default_config_values() {
@@ -422,15 +464,39 @@ mod tests {
 
     #[test]
     fn test_cidr_whitelist_matches_subnet() {
-        let cfg = IdsConfig::from_toml_str(
+        let mut cfg = IdsConfig::from_toml_str(
             r#"whitelist = ["192.168.1.0/24", "10.0.0.5", "bozuk/40"]"#,
         )
         .expect("TOML parse basarisiz");
+
+        // Gecersiz girdi tek uyari olarak raporlanmali
+        let warnings = cfg.validate();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("bozuk/40"));
 
         let wl = cfg.parse_whitelist();
         assert_eq!(wl.len(), 2);
         assert!(wl.contains(&Ipv4Addr::new(192, 168, 1, 77)));
         assert!(wl.contains(&Ipv4Addr::new(10, 0, 0, 5)));
         assert!(!wl.contains(&Ipv4Addr::new(192, 168, 2, 1)));
+    }
+
+    #[test]
+    fn test_validate_fixes_ips_values() {
+        let mut cfg = IdsConfig::from_toml_str(
+            r#"
+                [ips]
+                max_blocked_ips = 0
+                block_duration_secs = 0
+            "#,
+        )
+        .expect("TOML parse basarisiz");
+
+        let warnings = cfg.validate();
+
+        assert_eq!(cfg.ips.max_blocked_ips, DEFAULT_MAX_BLOCKED_IPS);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|w| w.contains("max_blocked_ips")));
+        assert!(warnings.iter().any(|w| w.contains("block_duration_secs")));
     }
 }

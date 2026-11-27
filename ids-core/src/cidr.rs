@@ -2,8 +2,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::Ipv4Addr;
 
-use crate::logs;
-
 /// "a.b.c.d/prefix" bicimindeki IPv4 ag blogu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ipv4Cidr {
@@ -53,6 +51,11 @@ impl Ipv4Cidr {
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
         (u32::from(ip) & Self::mask(self.prefix)) == self.network
     }
+
+    /// Blok tum IPv4 uzayini mi kapsiyor (/0)?
+    pub fn covers_all(&self) -> bool {
+        self.prefix == 0
+    }
 }
 
 impl fmt::Display for Ipv4Cidr {
@@ -73,38 +76,19 @@ impl IpMatcher {
         Self::default()
     }
 
-    /// Metin listesini coz; gecersiz girdileri uyariyla atla.
+    /// Metin listesini coz; gecersiz girdiler sessizce atlanir.
     /// Hem "1.2.3.4" hem "1.2.3.0/24" kabul edilir.
-    pub fn parse_all(entries: &[String], label: &str) -> Self {
+    /// Gecersiz girdilerin raporlanmasi icin `IdsConfig::validate` kullanilir.
+    pub fn parse_all(entries: &[String]) -> Self {
         let mut matcher = Self::new();
 
         for entry in entries {
             if entry.contains('/') {
-                match Ipv4Cidr::parse(entry) {
-                    Ok(cidr) => {
-                        if cidr.prefix == 0 {
-                            logs::warn(&format!(
-                                "{}: /0 tum IPv4 trafigini kapsar ({})",
-                                label, cidr
-                            ));
-                        }
-                        matcher.cidrs.push(cidr);
-                    }
-                    Err(e) => logs::warn(&format!(
-                        "Gecersiz {} girdisi atlandi: {}",
-                        label, e
-                    )),
+                if let Ok(cidr) = Ipv4Cidr::parse(entry) {
+                    matcher.cidrs.push(cidr);
                 }
-            } else {
-                match entry.trim().parse::<Ipv4Addr>() {
-                    Ok(ip) => {
-                        matcher.exact.insert(ip);
-                    }
-                    Err(_) => logs::warn(&format!(
-                        "Gecersiz {} IP'si atlandi: {}",
-                        label, entry
-                    )),
-                }
+            } else if let Ok(ip) = entry.trim().parse::<Ipv4Addr>() {
+                matcher.exact.insert(ip);
             }
         }
 
@@ -180,7 +164,7 @@ mod tests {
             "bozuk_girdi".to_string(),
             "10.0.0.0/40".to_string(),
         ];
-        let matcher = IpMatcher::parse_all(&entries, "test");
+        let matcher = IpMatcher::parse_all(&entries);
 
         assert_eq!(matcher.len(), 2);
         assert!(matcher.contains(&Ipv4Addr::new(10, 0, 0, 5)));
