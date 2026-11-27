@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pcap::{Capture, Device};
+use crate::ips::IpsEngine;
 use crate::logs;
 use crate::parser;
 use crate::rules::RuleEngine;
@@ -38,7 +40,11 @@ pub fn get_interface(index: usize) -> Option<Device> {
 }
 
 /// Seçilen arayüzde paket yakalamaya başla
-pub fn start_capture(device: Device, engine: &mut RuleEngine) -> Result<(), String> {
+pub fn start_capture(
+    device: Device,
+    engine: &mut RuleEngine,
+    ips: &mut IpsEngine,
+) -> Result<(), String> {
     let running = Arc::new(AtomicBool::new(true));
     let r = Arc::clone(&running);
 
@@ -69,8 +75,16 @@ pub fn start_capture(device: Device, engine: &mut RuleEngine) -> Result<(), Stri
 
     let mut packet_count: u64 = 0;
     let mut alert_count: u64 = 0;
+    let tick_interval = Duration::from_secs(1);
+    let mut last_tick = Instant::now();
 
     while running.load(Ordering::SeqCst) {
+        // Süresi dolan engelleri en fazla saniyede bir temizle
+        if last_tick.elapsed() >= tick_interval {
+            ips.tick();
+            last_tick = Instant::now();
+        }
+
         match cap.next_packet() {
             Ok(packet) => {
                 packet_count += 1;
@@ -91,6 +105,9 @@ pub fn start_capture(device: Device, engine: &mut RuleEngine) -> Result<(), Stri
                                 logs::info(&format!("{}", rule_match));
                             }
                         }
+
+                        // Alarm sonrası kaynak IP'yi IPS'e bildir (dry-run ise sadece loglar)
+                        ips.handle_alarm(&parsed, &rule_match.rule_name);
                     }
 
                     // Her 100 pakette durum bilgisi

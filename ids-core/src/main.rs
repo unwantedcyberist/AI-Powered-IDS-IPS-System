@@ -106,7 +106,8 @@ fn main() {
 
             let cfg = config::IdsConfig::load_or_default(&cfg_path);
             let mut engine = rules::RuleEngine::from_config(&cfg);
-            if let Err(err) = sniffer::start_capture(device, &mut engine) {
+            let mut ips = ips::IpsEngine::from_config(&cfg);
+            if let Err(err) = sniffer::start_capture(device, &mut engine, &mut ips) {
                 logs::alert(&err);
                 process::exit(1);
             }
@@ -300,6 +301,62 @@ fn run_tests(cfg_path: &std::path::Path) {
         logs::alert(">> Test 8 Sonucu: config.toml ile yapilandirma basarili (Alarm verildi).");
     } else {
         logs::warn(">> Test 8 Sonucu: config.toml yapilandirmasi beklenen alarmi vermedi!");
+    }
+
+    // Test 9: IPS dry-run (alarm -> engel kaydi -> tick)
+    logs::info("--- Test 9: IPS dry-run ---");
+    let mut ips_engine = ips::IpsEngine::from_config(&cfg);
+    if !ips_engine.enabled() {
+        logs::warn(">> Test 9 Sonucu: IPS kapali (enabled = false), senaryo atlandi.");
+    } else if !ips_engine.dry_run() {
+        logs::warn(">> Test 9 Sonucu: dry_run kapali! Bu test yalnizca dry-run icin.");
+    } else {
+        let attacker_ip = std::net::Ipv4Addr::new(203, 0, 113, 77);
+        let ips_pkt = parser::Packet {
+            src_ip: attacker_ip,
+            dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+            protocol: parser::Protocol::TCP,
+            src_port: Some(40000),
+            dst_port: Some(4444),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            payload_len: 0,
+        };
+
+        // 1) Alarm -> dry-run engel kaydi
+        let blocked_ok = match ips_engine.handle_alarm(&ips_pkt, "Test: zararli port") {
+            Some(record) => record.dry_run && ips_engine.is_blocked(&attacker_ip),
+            None => false,
+        };
+
+        // 2) Korumali IP (loopback) engellenmemeli
+        let protected_pkt = parser::Packet {
+            src_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            ..ips_pkt.clone()
+        };
+        let protected_ok = ips_engine
+            .handle_alarm(&protected_pkt, "Test: korumali IP")
+            .is_none();
+
+        // 3) Suresi dolan engel tick ile kaldirilmali
+        let mut zero_cfg = cfg.clone();
+        zero_cfg.ips.block_duration_secs = 0;
+        let mut zero_engine = ips::IpsEngine::from_config(&zero_cfg);
+        zero_engine.handle_alarm(&ips_pkt, "Test: tick");
+        let expired_ok =
+            zero_engine.tick().contains(&attacker_ip) && zero_engine.blocked_count() == 0;
+
+        if blocked_ok && protected_ok && expired_ok {
+            logs::alert(
+                ">> Test 9 Sonucu: IPS dry-run basarili (engel kaydi, korumali IP ve tick dogrulandi).",
+            );
+        } else {
+            logs::warn(&format!(
+                ">> Test 9 Sonucu: IPS testi basarisiz (engel={}, korumali={}, tick={})",
+                blocked_ok, protected_ok, expired_ok
+            ));
+        }
     }
 
     logs::info("Testler tamamlandi.");
