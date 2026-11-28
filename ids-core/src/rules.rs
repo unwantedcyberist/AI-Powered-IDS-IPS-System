@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use crate::cidr::IpMatcher;
-use crate::config::IdsConfig;
+use crate::config::{IdsConfig, PortSeverity};
 use crate::parser::{Packet, Protocol};
 
 // ───────── Önem Seviyesi ─────────
@@ -23,6 +23,15 @@ impl fmt::Display for Severity {
             Severity::Warn => write!(f, "WARN"),
             Severity::Alert => write!(f, "ALERT"),
         }
+    }
+}
+
+/// Yapılandırmadaki port önem derecesini kural motoruna çevir.
+fn severity_from_config(severity: PortSeverity) -> Severity {
+    match severity {
+        PortSeverity::Alert => Severity::Alert,
+        PortSeverity::Warn => Severity::Warn,
+        PortSeverity::Info => Severity::Info,
     }
 }
 
@@ -227,7 +236,7 @@ pub struct RuleEngine {
     port_scan_tracker: PortScanTracker,
     cooldowns: HashMap<(Ipv4Addr, String), Instant>,
     whitelist: IpMatcher,
-    dangerous_ports: Vec<(u16, String)>,
+    dangerous_ports: Vec<(u16, String, Severity)>,
     last_cleanup: Instant,
     pub cooldown_duration: Duration,
     cleanup_interval: Duration,
@@ -264,7 +273,13 @@ impl RuleEngine {
             ),
             cooldowns: HashMap::new(),
             whitelist: config.parse_whitelist(),
-            dangerous_ports: config.dangerous_port_pairs(),
+            dangerous_ports: config
+                .dangerous_port_rules()
+                .into_iter()
+                .map(|(port, description, severity)| {
+                    (port, description, severity_from_config(severity))
+                })
+                .collect(),
             last_cleanup: Instant::now(),
             cooldown_duration: Duration::from_secs(config.cooldown_secs),
             cleanup_interval: Duration::from_secs(10),
@@ -390,11 +405,11 @@ impl RuleEngine {
     fn check_dangerous_port(&self, packet: &Packet) -> Option<RuleMatch> {
         let dst_port = packet.dst_port?;
 
-        for (port, description) in &self.dangerous_ports {
+        for (port, description, severity) in &self.dangerous_ports {
             if dst_port == *port {
                 return Some(RuleMatch {
                     rule_name: format!("ZARARLI_PORT: {} (port {})", description, port),
-                    severity: Severity::Alert,
+                    severity: *severity,
                     packet: packet.clone(),
                 });
             }
@@ -596,7 +611,7 @@ mod tests {
     #[test]
     fn test_all_dangerous_ports() {
         let mut engine = RuleEngine::new();
-        for &(port, _) in DEFAULT_DANGEROUS_PORTS {
+        for &(port, _, _) in DEFAULT_DANGEROUS_PORTS {
             let pkt = make_tcp_packet([172, 16, 0, 1], port);
             let result = engine.evaluate(&pkt);
             assert!(result.is_alarm(), "Port {} tespiti basarisiz!", port);
@@ -652,6 +667,32 @@ mod tests {
         // Hedef A'ya 5. portu tara -> Şimdi alarm verilmeli!
         let pkt = make_tcp_packet_to_dst(src, dst_a, 3389);
         assert!(engine.evaluate(&pkt).is_alarm());
+    }
+
+    #[test]
+    fn test_suspicious_ports_are_warn_not_alert() {
+        let mut engine = RuleEngine::new();
+
+        for port in [5555, 8443] {
+            let pkt = make_tcp_packet([192, 168, 1, 60], port);
+            match engine.evaluate(&pkt) {
+                EvaluationResult::Alarm(m) => {
+                    assert_eq!(m.severity, Severity::Warn, "port {}", port)
+                }
+                other => panic!("port {} icin alarm bekleniyordu: {:?}", port, other),
+            }
+        }
+    }
+
+    #[test]
+    fn test_high_risk_port_still_alert() {
+        let mut engine = RuleEngine::new();
+        let pkt = make_tcp_packet([192, 168, 1, 61], 4444);
+
+        match engine.evaluate(&pkt) {
+            EvaluationResult::Alarm(m) => assert_eq!(m.severity, Severity::Alert),
+            other => panic!("4444 icin alarm bekleniyordu: {:?}", other),
+        }
     }
 
     #[test]

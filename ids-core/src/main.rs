@@ -428,6 +428,33 @@ fn run_tests(cfg_path: &std::path::Path) {
         ));
     }
 
+    // Test 12: Supheli portlar WARN seviyesinde (yanlis pozitif azaltma)
+    logs::info("--- Test 12: Supheli port severity (5555/8443 -> WARN) ---");
+    let mut sev_engine = rules::RuleEngine::new();
+    let mut sev_ok = true;
+    for port in [5555u16, 8443u16] {
+        let sev_pkt = parser::Packet {
+            src_ip: std::net::Ipv4Addr::new(198, 51, 100, 10),
+            dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+            protocol: parser::Protocol::TCP,
+            src_port: Some(42000),
+            dst_port: Some(port),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            payload_len: 0,
+        };
+        match sev_engine.evaluate(&sev_pkt) {
+            rules::EvaluationResult::Alarm(m) if m.severity == rules::Severity::Warn => {}
+            _ => sev_ok = false,
+        }
+    }
+    if sev_ok {
+        logs::alert(">> Test 12 Sonucu: 5555/8443 WARN olarak siniflandirildi.");
+    } else {
+        logs::warn(">> Test 12 Sonucu: Supheli port severity beklenen sekilde degil!");
+    }
+
     logs::info("Testler tamamlandi.");
 }
 

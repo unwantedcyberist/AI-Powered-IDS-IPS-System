@@ -40,6 +40,8 @@ threshold = 10
 window_secs = 10
 
 # Bilinen zararli veya supheli hedef portlar
+# severity: "alert" (varsayilan), "warn", "info"
+# Mesru kullanicisi olan portlari "warn" yaparak alarm gurultusunu azaltabilirsiniz.
 [[dangerous_ports]]
 port = 4444
 description = "Metasploit varsayilan port"
@@ -51,6 +53,7 @@ description = "Back Orifice trojan"
 [[dangerous_ports]]
 port = 5555
 description = "Android ADB uzaktan erisim"
+severity = "warn"
 
 [[dangerous_ports]]
 port = 1337
@@ -67,3 +70,4 @@ description = "IRC botnet C2 kanali"
 [[dangerous_ports]]
 port = 8443
 description = "Supheli HTTPS alternatif"
+severity = "warn"

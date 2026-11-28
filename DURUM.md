@@ -7,10 +7,11 @@
 - **CIDR beyaz liste**: `cidr.rs` (`Ipv4Cidr` + `IpMatcher`); `whitelist`, `local_ips`, `gateway`, `dns_servers` hem tek IP hem `a.b.c.d/prefix` kabul eder.
 - **Tek noktadan doğrulama**: IP/CIDR listeleri `validate()` içinde kontrol edilir (geçersiz girdi ve `/0` uyarısı bir kez loglanır; motorlar sessizce atlar).
 - **Log/temizlik**: `BlockRecord` için `Display` + yukarı yuvarlanan `remaining_secs`; `ips.rs` dead-code uyarıları kaldırıldı (check temiz).
-- **Test modu**: Test 10 (config doğrulama), Test 11 (CIDR beyaz liste).
-- **Testler**: 46 birim testi + `--test` Test 1-11 geçiyor; `cargo check` uyarısız.
+- **Test modu**: Test 10 (config doğrulama), Test 11 (CIDR beyaz liste), Test 12 (port severity).
+- **Yanlış pozitif azaltma**: `dangerous_ports` artık port bazında `severity` alır (`alert`/`warn`/`info`, varsayılan `alert`); 5555 ve 8443 varsayılan olarak `warn`.
+- **Testler**: 49 birim testi + `--test` Test 1-12 geçiyor; `cargo check` uyarısız.
 
 ## Bilinen riskler / sıradaki
-- 8443/5555 portları yanlış pozitif üretebilir.
+- Diğer portlar için de `severity` ayarlanabilir; 8443/5555 artık ALERT üretmiyor.
 - Gerçek firewall engellemesi henüz yok; `dry_run = true` kalacak.
-- Sıradaki: gerçek engelleme katmanı (Windows Firewall) veya yanlış pozitif azaltma.
+- Sıradaki: gerçek engelleme katmanı (Windows Firewall).

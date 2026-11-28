@@ -18,14 +18,22 @@ pub const DEFAULT_WHITELIST: &[&str] = &[
     "255.255.255.255", // Broadcast
 ];
 
-pub const DEFAULT_DANGEROUS_PORTS: &[(u16, &str)] = &[
-    (4444, "Metasploit varsayilan port"),
-    (31337, "Back Orifice trojan"),
-    (5555, "Android ADB uzaktan erisim"),
-    (1337, "Yaygin hackleme portu"),
-    (12345, "NetBus trojan"),
-    (6667, "IRC botnet C2 kanali"),
-    (8443, "Supheli HTTPS alternatif"),
+pub const DEFAULT_DANGEROUS_PORTS: &[(u16, &str, PortSeverity)] = &[
+    (4444, "Metasploit varsayilan port", PortSeverity::Alert),
+    (31337, "Back Orifice trojan", PortSeverity::Alert),
+    (
+        5555,
+        "Android ADB uzaktan erisim",
+        PortSeverity::Warn,
+    ),
+    (1337, "Yaygin hackleme portu", PortSeverity::Alert),
+    (12345, "NetBus trojan", PortSeverity::Alert),
+    (6667, "IRC botnet C2 kanali", PortSeverity::Alert),
+    (
+        8443,
+        "Supheli HTTPS alternatif",
+        PortSeverity::Warn,
+    ),
 ];
 
 pub const DEFAULT_MAX_BLOCKED_IPS: usize = 10_000;
@@ -75,10 +83,23 @@ impl ThresholdConfig {
 }
 
 // ───────── Zararlı Port Tanımı ─────────
+/// Zararlı port eşleşmesinin önem derecesi (TOML'de "alert"/"warn"/"info").
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PortSeverity {
+    #[default]
+    Alert,
+    Warn,
+    Info,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DangerousPortConfig {
     pub port: u16,
     pub description: String,
+    /// Belirtilmezse `Alert` kullanılır (geriye dönük uyumlu).
+    #[serde(default)]
+    pub severity: PortSeverity,
 }
 
 // ───────── Ana IDS Yapılandırması ─────────
@@ -113,9 +134,10 @@ impl Default for IdsConfig {
             whitelist: DEFAULT_WHITELIST.iter().map(|s| (*s).to_string()).collect(),
             dangerous_ports: DEFAULT_DANGEROUS_PORTS
                 .iter()
-                .map(|&(port, desc)| DangerousPortConfig {
+                .map(|&(port, desc, severity)| DangerousPortConfig {
                     port,
                     description: desc.to_string(),
+                    severity,
                 })
                 .collect(),
             ips: IpsConfig::default(),
@@ -323,11 +345,11 @@ impl IdsConfig {
         matcher
     }
 
-    /// Zararlı portları `(u16, String)` listesi olarak döndür
-    pub fn dangerous_port_pairs(&self) -> Vec<(u16, String)> {
+    /// Zararlı portları `(port, açıklama, önem)` listesi olarak döndür
+    pub fn dangerous_port_rules(&self) -> Vec<(u16, String, PortSeverity)> {
         self.dangerous_ports
             .iter()
-            .map(|p| (p.port, p.description.clone()))
+            .map(|p| (p.port, p.description.clone(), p.severity))
             .collect()
     }
 }
@@ -384,9 +406,25 @@ mod tests {
         assert!(wl.contains(&Ipv4Addr::new(192, 168, 1, 1)));
         assert!(wl.contains(&Ipv4Addr::new(10, 0, 0, 1)));
 
-        let ports = cfg.dangerous_port_pairs();
+        let ports = cfg.dangerous_port_rules();
         assert_eq!(ports.len(), 1);
-        assert_eq!(ports[0], (9999, "Ozel test portu".to_string()));
+        assert_eq!(
+            ports[0],
+            (9999, "Ozel test portu".to_string(), PortSeverity::Alert)
+        );
+    }
+
+    #[test]
+    fn test_default_suspicious_ports_are_warn() {
+        let cfg = IdsConfig::default();
+        let warn_ports: Vec<u16> = cfg
+            .dangerous_ports
+            .iter()
+            .filter(|p| p.severity == PortSeverity::Warn)
+            .map(|p| p.port)
+            .collect();
+
+        assert_eq!(warn_ports, vec![5555, 8443]);
     }
 
     #[test]
