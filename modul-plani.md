@@ -1,88 +1,63 @@
 # IDS Projesi — Modül Planı
 
-> `ids-core` projesi `cargo new ids-core --name ids_core` ile oluşturuldu.
+> Bu dosya başlangıçtaki planı değil, **gerçek dosya yapısını** ve kalan işleri yansıtır.
 
-## Planlanan Klasör Yapısı
+## Gerçek Klasör Yapısı
 
 ```
-ids-core/
-├── Cargo.toml
-└── src/
-    ├── main.rs          ← giriş noktası, modülleri birbirine bağlar
-    ├── sniffer/
-    │   └── mod.rs
-    ├── rules/
-    │   └── mod.rs
-    └── logs/
-        └── mod.rs
+ids-project/
+├── README.md
+├── DURUM.md
+├── docs/
+│   └── kali-test.md
+└── ids-core/
+    ├── Cargo.toml
+    ├── build.rs              ← wpcap/Packet + Windows WaitOnAddress bağlama
+    ├── config.toml
+    └── src/
+        ├── main.rs           ← CLI, mod seçimi, Test 1-13
+        ├── config.rs         ← TOML okuma + doğrulama
+        ├── cidr.rs           ← IPv4 CIDR / IpMatcher
+        ├── parser.rs         ← Ethernet/VLAN/loopback/IPv4 → Packet
+        ├── rules.rs          ← RuleEngine (tespit + cooldown)
+        ├── ips.rs            ← IpsEngine (süreli engel)
+        ├── firewall.rs       ← Firewall trait, DryRun + Netsh
+        ├── sniffer.rs        ← Npcap yakalama döngüsü
+        └── logs.rs           ← INFO/WARN/ALERT kaydı
 ```
-
----
 
 ## Modüller
 
-### 1. `sniffer` — Paket Yakalama
-**Sorumluluğu:** Ham ağ trafiğini dinleyip ayrıştırmak.
+| Modül | Sorumluluk |
+|-------|------------|
+| `main.rs` | Argümanları çözer (`--list`, `-i`, `-c`, `--test`, `--enforce`), motorları kurar, test senaryolarını çalıştırır. |
+| `config.rs` | `config.toml`'u okur; eşikler, beyaz liste, zararlı portlar ve `[ips]` ayarlarını doğrular. Bilinmeyen anahtar hatadır. |
+| `cidr.rs` | `a.b.c.d/prefix` çözümleme; tam IP + CIDR eşleştirme. |
+| `parser.rs` | Ethernet, 802.1Q/QinQ, loopback ve ham IPv4'ü `Packet`'a çevirir; fragment ve padding farkındadır. |
+| `rules.rs` | `RuleEngine`: zararlı port, port tarama, ICMP/SYN flood, cooldown, beyaz liste, takip limitleri. |
+| `ips.rs` | `IpsEngine`: alarm → engel kaydı, `min_block_severity`, süre dolunca `unblock`, kapanışta `unblock_all`. |
+| `firewall.rs` | `Firewall` trait'i; `DryRunFirewall` ve `NetshFirewall` (`IDS_BLOCK_*`). |
+| `sniffer.rs` | Npcap ile dinler, Ctrl+C yakalar, saniyede bir `ips.tick()` çağırır. |
+| `logs.rs` | Zaman damgalı konsol çıktısı + `ids.log` (append). |
 
-| Görev | Açıklama |
-|-------|----------|
-| Arayüz seçimi | Kullanıcının belirttiği ağ arayüzünü açar (Npcap/pcap üzerinden) |
-| Paket yakalama | Ham Ethernet/IP paketlerini yakalar |
-| Ayrıştırma | IP, TCP, UDP başlıklarını parse eder |
-| Çıktı | Her paket için yapılandırılmış bir `Packet` struct döndürür |
-
-**Bağımlılık:** `pcap` crate (Windows → Npcap)
-
----
-
-### 2. `rules` — Kural Motoru
-**Sorumluluğu:** Yakalanan paketi kurallara göre değerlendirmek ve saldırı tespiti yapmak.
-
-| Görev | Açıklama |
-|-------|----------|
-| Kural tanımı | Her kural: protokol + eşleşme koşulları + aksiyon |
-| Kural yükleme | Başlangıçta bir kural listesi yükler (önce sabit kodlu, sonra dosyadan) |
-| Eşleştirme | Paketi sırayla kurallara karşı test eder |
-| Sonuç | `RuleMatch { rule_name, severity, packet }` döndürür ya da `None` |
-
-**İlk kurallar (örnek):**
-- Port tarama tespiti (SYN flood)
-- ICMP ping flood
-- Bilinen zararlı port erişimi (örn. 4444, 31337)
-
----
-
-### 3. `logs` — Olay Kaydı
-**Sorumluluğu:** Tespit edilen olayları kayıt altına almak.
-
-| Görev | Açıklama |
-|-------|----------|
-| Konsol çıktısı | Renk kodlu, timestamp'li uyarı mesajları |
-| Dosya kaydı | Olayları `.log` dosyasına yazar (append modunda) |
-| Önem seviyesi | `INFO`, `WARN`, `ALERT` seviyeleri |
-| Format | `[ZAMAN] [SEVİYE] [KURAL] KAYNAK_IP → HEDEF_IP:PORT` |
-
-**Bağımlılık:** `chrono` (zaman), ileride `log` + `env_logger`
-
----
-
-## `main.rs` Akışı (Planlama)
+## Akış
 
 ```
-main()
- ├─ Kullanıcıdan arayüz adı al (arg veya etkileşimli)
- ├─ rules::load() → kural listesini yükle
- ├─ sniffer::start(arayüz) → paket akışını başlat
- └─ loop:
-      paket = sniffer::next_packet()
-      eşleşme = rules::evaluate(paket)
-      if eşleşme → logs::alert(eşleşme)
+main
+ ├─ config::load_or_default + validate
+ ├─ RuleEngine::from_config
+ ├─ build_firewall (--enforce + dry_run=false ise gerçek)
+ └─ sniffer::start_capture
+      ├─ parser::parse_packet
+      ├─ rules::evaluate
+      ├─ logs (INFO/WARN/ALERT)
+      └─ ips::handle_alarm → firewall::block
 ```
 
----
+## Kalan İşler
 
-## Sonraki Adım
-
-1. `Cargo.toml`'a `pcap` ve `chrono` bağımlılıklarını ekle
-2. `src/sniffer/mod.rs`, `src/rules/mod.rs`, `src/logs/mod.rs` dosyalarını iskelet haliyle oluştur
-3. `main.rs`'i modülleri bağlayacak şekilde güncelle
+1. Gerçek `--enforce` denemesi (yönetici + test ağı).
+2. Başlangıçta yetim `IDS_BLOCK_*` kurallarını temizleme.
+3. IPv6 ve ARP desteği; yalnızca gelen trafik yerine çift yönlü engelleme.
+4. Log rotation ve yapılandırılabilir log yolu.
+5. Spoofing'e karşı ek doğrulama (TTL / akış takibi) ve alarm hız sınırı.

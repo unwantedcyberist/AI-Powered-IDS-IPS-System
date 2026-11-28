@@ -13,10 +13,16 @@
 - **Log/temizlik**: `BlockRecord` için `Display` + yukarı yuvarlanan `remaining_secs`.
 - **Test modu**: Test 9 (IPS + severity), Test 10 (config doğrulama), Test 11 (CIDR beyaz liste), Test 12 (port severity), Test 13 (firewall öneki + `--enforce` kapısı).
 - **Yanlış pozitif azaltma**: `dangerous_ports` port bazında `severity` alır (`alert`/`warn`/`info`, varsayılan `alert`); 5555 ve 8443 varsayılan olarak `warn`.
-- **Testler**: 58 birim testi + `--test` Test 1-13 geçiyor; `cargo check` uyarısız.
+- **Parser sertleştirme**: 802.1Q/QinQ VLAN etiketleri, ilk olmayan IPv4 fragmentlerde port/bayrak okumama, IPv4 `total length` ile Ethernet padding'ini dışlama.
+- **Kural doğruluğu**: Port tarama yalnızca ACK'siz bağlantı denemelerini sayar; ICMP flood yalnızca Echo Request (tip 8); spoofing'e karşı `FloodTracker`/`PortScanTracker` için 100.000 kayıt üst limiti.
+- **Config sertleştirme**: Tüm struct'larda `deny_unknown_fields` (yazım hatası artık hata verir); `cooldown_secs = 0` uyarısı; gönderilen `config.toml` için parse + doğrulama testi.
+- **Dokümantasyon**: `README.md` (kurulum, kullanım, config referansı, sınırlar) ve `docs/kali-test.md` (Kali dry-run + `--enforce` testi, yer tutuculu).
+- **Testler**: 70 birim testi + `--test` Test 1-13 geçiyor; `cargo check` uyarısız.
 
 ## Bilinen riskler / sıradaki
-- Kali'den dry-run saldırı testi dokümanı henüz yazılmadı (Kali IP/arayüzü yer tutucu olacak).
-- `NetshFirewall` yönetici yetkisi ister; `--enforce` ile çalıştırılmadan önce test ağında denenmeli.
-- Uygulama çökerse `IDS_BLOCK_*` kuralları kalabilir; elle temizlik: `netsh advfirewall firewall delete rule name=IDS_BLOCK_<ip>`.
-- Sıradaki: Kali test dokümanı, sonra gerçek `--enforce` denemesi.
+- Gerçek `--enforce` denemesi henüz yapılmadı; `NetshFirewall` yönetici ister ve test ağında denenmeli.
+- Uygulama çökerse `IDS_BLOCK_*` kuralları kalabilir; başlangıçta yetim kural temizliği yok. Elle temizlik: `netsh advfirewall firewall delete rule name=IDS_BLOCK_<ip>`.
+- Yalnızca IPv4: IPv6 ve ARP tespiti yok. Firewall kuralı yalnızca gelen trafiği engeller (`dir=in`).
+- Kaynak IP sahteleme engellemeyi atlatabilir; `max_blocked_ips` yüksekse çok sayıda `netsh` çağrısı yakalamayı yavaşlatır.
+- Log dosyası sınırsız büyür (rotation yok); yakalama tek iş parçacığında.
+- Sıradaki: gerçek `--enforce` denemesi, IPv6/ARP desteği, log rotation ve başlangıç kural temizliği.
