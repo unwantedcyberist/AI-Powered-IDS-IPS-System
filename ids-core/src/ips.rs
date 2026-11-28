@@ -390,6 +390,10 @@ mod tests {
             Ok(())
         }
 
+        fn cleanup_stale(&mut self) -> Result<usize, String> {
+            Ok(0)
+        }
+
         fn is_real(&self) -> bool {
             true
         }

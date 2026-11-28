@@ -17,6 +17,34 @@ pub fn rule_name(ip: &Ipv4Addr) -> String {
     format!("{}{}", RULE_PREFIX, ip)
 }
 
+/// `netsh ... show rule name=all` ciktisindan `IDS_BLOCK_*` kural adlarini
+/// topla. Cikti dili (Turkce/Ingilizce) onemli degil; onek aranir.
+fn parse_stale_rule_names(output: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+
+    output
+        .lines()
+        .filter_map(|line| {
+            let start = line.find(RULE_PREFIX)?;
+            let token = line[start..].split_whitespace().next()?;
+
+            if token.len() <= RULE_PREFIX.len() {
+                return None;
+            }
+            // Komut enjeksiyonunu onlemek icin yalnizca guvenli karakterler.
+            if !token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            {
+                return None;
+            }
+
+            Some(token.to_string())
+        })
+        .filter(|name| seen.insert(name.clone()))
+        .collect()
+}
+
 /// Engel katmani soyutlamasi. Gercek uygulama (netsh) ve dry-run ayni arayuzu kullanir.
 pub trait Firewall: fmt::Debug {
     /// IP'yi engelle. Ayni IP icin tekrar cagrilmasi guvenli olmalidir.
@@ -25,6 +53,8 @@ pub trait Firewall: fmt::Debug {
     fn unblock(&mut self, ip: Ipv4Addr) -> Result<(), String>;
     /// Bu katmanin actigi tum engelleri kaldir (kapanis temizligi).
     fn unblock_all(&mut self) -> Result<(), String>;
+    /// Onceki oturumlardan kalan kendi kurallarini sil; silinen sayisini dondur.
+    fn cleanup_stale(&mut self) -> Result<usize, String>;
     /// Gercek kural yaziyor mu? (dry-run ise false)
     fn is_real(&self) -> bool;
 }
@@ -52,6 +82,10 @@ impl Firewall for DryRunFirewall {
     fn unblock_all(&mut self) -> Result<(), String> {
         logs::info("Tum engeller kaldirildi (dry-run).");
         Ok(())
+    }
+
+    fn cleanup_stale(&mut self) -> Result<usize, String> {
+        Ok(0)
     }
 
     fn is_real(&self) -> bool {
@@ -173,6 +207,32 @@ impl Firewall for NetshFirewall {
         }
     }
 
+    fn cleanup_stale(&mut self) -> Result<usize, String> {
+        let output = Command::new("netsh")
+            .args(["advfirewall", "firewall", "show", "rule", "name=all"])
+            .output()
+            .map_err(|e| format!("netsh calistirilamadi: {}", e))?;
+
+        // Kural yoksa netsh sifir olmayan kod donebilir; yine de stdout'u tara.
+        let text = String::from_utf8_lossy(&output.stdout);
+        let names = parse_stale_rule_names(&text);
+
+        let mut removed = 0;
+        for name in names {
+            let args = vec![
+                "advfirewall".to_string(),
+                "firewall".to_string(),
+                "delete".to_string(),
+                "rule".to_string(),
+                format!("name={}", name),
+            ];
+            Self::run(&args)?;
+            removed += 1;
+        }
+
+        Ok(removed)
+    }
+
     fn is_real(&self) -> bool {
         true
     }
@@ -219,6 +279,33 @@ mod tests {
         assert!(fw.block(ip, "TEST").is_ok());
         assert!(fw.unblock(ip).is_ok());
         assert!(fw.unblock_all().is_ok());
+        assert_eq!(fw.cleanup_stale().expect("dry-run temizlik"), 0);
+    }
+
+    #[test]
+    fn test_parse_stale_rule_names_turkish_and_english() {
+        let output = r#"
+Kural Adi:                            IDS_BLOCK_203.0.113.5
+Etkin:                                Evet
+Kural Adi:                            IDS_BLOCK_198.51.100.7
+
+Rule Name:                            IDS_BLOCK_203.0.113.5
+Rule Name:                            BenimKuralim
+"#;
+        let names = parse_stale_rule_names(output);
+        assert_eq!(
+            names,
+            vec![
+                "IDS_BLOCK_203.0.113.5".to_string(),
+                "IDS_BLOCK_198.51.100.7".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_stale_rule_names_rejects_unsafe_tokens() {
+        let output = "Kural Adi: IDS_BLOCK_1.2.3.4;rm\nKural Adi: IDS_BLOCK_\n";
+        assert!(parse_stale_rule_names(output).is_empty());
     }
 
     #[test]

@@ -121,7 +121,20 @@ fn main() {
 
             let cfg = config::IdsConfig::load_or_default(&cfg_path);
             let mut engine = rules::RuleEngine::from_config(&cfg);
-            let firewall = build_firewall(&cfg, opts.enforce);
+            let mut firewall = build_firewall(&cfg, opts.enforce);
+
+            // Onceki oturum cokmusse kalan kendi firewall kurallarini temizle.
+            if firewall.is_real() {
+                match firewall.cleanup_stale() {
+                    Ok(0) => logs::info("Onceki oturumdan kalan IDS_BLOCK_ kurali yok."),
+                    Ok(n) => logs::warn(&format!(
+                        "Onceki oturumdan kalan {} IDS_BLOCK_ kurali silindi.",
+                        n
+                    )),
+                    Err(e) => logs::warn(&format!("Yetim kural temizligi basarisiz: {}", e)),
+                }
+            }
+
             let mut ips = ips::IpsEngine::with_firewall(&cfg, firewall);
             logs::info(&format!(
                 "IPS: enabled={} dry_run={} min_block_severity={}",
