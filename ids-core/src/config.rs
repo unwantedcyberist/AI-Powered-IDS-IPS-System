@@ -46,6 +46,9 @@ pub struct IpsConfig {
     pub dry_run: bool,
     pub block_duration_secs: u64,
     pub max_blocked_ips: usize,
+    /// Yalnizca bu onem ve uzerindeki alarmlar engellenir (varsayilan: alert).
+    /// `alert` -> sadece ALERT, `warn` -> WARN + ALERT, `info` -> hepsi.
+    pub min_block_severity: PortSeverity,
     /// Kendi makinenizin IP adresleri (asla engellenmez).
     pub local_ips: Vec<String>,
     /// Varsayilan ag gecidi (asla engellenmez).
@@ -61,6 +64,7 @@ impl Default for IpsConfig {
             dry_run: true,
             block_duration_secs: 600,
             max_blocked_ips: DEFAULT_MAX_BLOCKED_IPS,
+            min_block_severity: PortSeverity::Alert,
             local_ips: Vec::new(),
             gateway: None,
             dns_servers: Vec::new(),
@@ -91,6 +95,18 @@ pub enum PortSeverity {
     Alert,
     Warn,
     Info,
+}
+
+impl PortSeverity {
+    /// Karsilastirma sirasi: info < warn < alert.
+    #[allow(dead_code)]
+    pub fn rank(self) -> u8 {
+        match self {
+            PortSeverity::Info => 0,
+            PortSeverity::Warn => 1,
+            PortSeverity::Alert => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -440,6 +456,21 @@ mod tests {
         assert!(cfg.ips.dry_run);
         assert_eq!(cfg.ips.block_duration_secs, 600);
         assert_eq!(cfg.ips.max_blocked_ips, DEFAULT_MAX_BLOCKED_IPS);
+        assert_eq!(cfg.ips.min_block_severity, PortSeverity::Alert);
+    }
+
+    #[test]
+    fn test_min_block_severity_parsed() {
+        let cfg = IdsConfig::from_toml_str(
+            r#"
+                [ips]
+                min_block_severity = "warn"
+            "#,
+        )
+        .expect("TOML parse basarisiz");
+        assert_eq!(cfg.ips.min_block_severity, PortSeverity::Warn);
+        assert!(PortSeverity::Info.rank() < PortSeverity::Warn.rank());
+        assert!(PortSeverity::Warn.rank() < PortSeverity::Alert.rank());
     }
 
     #[test]

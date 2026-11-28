@@ -5,17 +5,19 @@ use std::time::{Duration, Instant};
 
 use crate::cidr::IpMatcher;
 use crate::config::IdsConfig;
+use crate::firewall::{DryRunFirewall, Firewall};
 use crate::logs;
 use crate::parser::Packet;
+use crate::rules::{severity_from_config, Severity};
 
 // NOT: Kaynak IP sahteleme (spoofing) riski vardir; saldirgan kendi IP'si
 // yerine mesru bir adresi kaynak gibi gosterebilir. Bu yuzden bir IP'yi
 // engellemek tek basina guvenilir bir savunma degildir; ileride TTL, TCP
 // parmak izi veya akis dogrulamasi gibi ek kontroller dusunulmelidir.
 //
-// Bu modul su an yalnizca "dry-run" (kuru calisma) yapar: gercek Windows
-// Firewall kurali eklemez, sadece engellenecek IP'yi bellekte tutup loglar.
-// Gercek engelleme ileride bu katmanin arkasina eklenmelidir.
+// Gercek engelleme `Firewall` trait'i uzerinden yapilir. Varsayilan olarak
+// `DryRunFirewall` kullanilir; gercek Windows Firewall kurallari yalnizca
+// `--enforce` bayragi ve `ips.dry_run = false` ile devreye girer.
 
 /// Engellenen tek bir IP'nin kaydi.
 #[derive(Debug, Clone)]
@@ -58,20 +60,29 @@ pub struct IpsEngine {
     dry_run: bool,
     block_duration: Duration,
     max_blocked: usize,
+    min_block_severity: Severity,
     blocked: HashMap<Ipv4Addr, BlockRecord>,
     protected: IpMatcher,
+    firewall: Box<dyn Firewall>,
 }
 
 impl IpsEngine {
-    /// Yapilandirmadan IPS motoru olustur.
+    /// Yapilandirmadan dry-run IPS motoru olustur.
     pub fn from_config(config: &IdsConfig) -> Self {
+        Self::with_firewall(config, Box::new(DryRunFirewall))
+    }
+
+    /// Verilen firewall katmaniyla IPS motoru olustur.
+    pub fn with_firewall(config: &IdsConfig, firewall: Box<dyn Firewall>) -> Self {
         Self {
             enabled: config.ips.enabled,
-            dry_run: config.ips.dry_run,
+            dry_run: !firewall.is_real(),
             block_duration: Duration::from_secs(config.ips.block_duration_secs),
             max_blocked: config.ips.max_blocked_ips.max(1),
+            min_block_severity: severity_from_config(config.ips.min_block_severity),
             blocked: HashMap::new(),
             protected: config.protected_ips(),
+            firewall,
         }
     }
 
@@ -81,6 +92,11 @@ impl IpsEngine {
 
     pub fn dry_run(&self) -> bool {
         self.dry_run
+    }
+
+    /// Bu onem ve uzerindeki alarmlar engellenir.
+    pub fn min_block_severity(&self) -> Severity {
+        self.min_block_severity
     }
 
     /// Su an takip edilen (engelli) IP sayisi.
@@ -102,14 +118,25 @@ impl IpsEngine {
             || ip.is_unspecified()
     }
 
-    /// Bir alarm icin kaynak IP'yi engelle (dry-run ise sadece logla).
+    /// Bir alarm icin kaynak IP'yi engelle.
     ///
+    /// - `severity`, `min_block_severity` esiginin altindaysa atlanir.
     /// - Korunan IP'ler atlanir.
     /// - Ayni IP zaten engelliyse tekrar loglanmaz.
     /// - Engel listesi `max_blocked` sinirina ulastiysa yeni kayit eklenmez,
     ///   yalnizca WARN loglanir.
-    pub fn handle_alarm(&mut self, packet: &Packet, reason: &str) -> Option<BlockRecord> {
+    pub fn handle_alarm(
+        &mut self,
+        packet: &Packet,
+        reason: &str,
+        severity: Severity,
+    ) -> Option<BlockRecord> {
         if !self.enabled {
+            return None;
+        }
+
+        // Yalnizca min_block_severity ve uzerindeki alarmlar engellenir.
+        if severity < self.min_block_severity {
             return None;
         }
 
@@ -145,10 +172,9 @@ impl IpsEngine {
             dry_run: self.dry_run,
         };
 
-        if self.dry_run {
-            logs::warn(&format!("ENGEL (dry-run): {}", record));
-        } else {
-            logs::warn(&format!("ENGEL: {}", record));
+        if let Err(e) = self.firewall.block(ip, reason) {
+            logs::warn(&format!("Engel uygulanamadi ({}): {}", ip, e));
+            return None;
         }
 
         self.blocked.insert(ip, record.clone());
@@ -168,6 +194,9 @@ impl IpsEngine {
 
         for ip in &expired {
             if let Some(record) = self.blocked.remove(ip) {
+                if let Err(e) = self.firewall.unblock(*ip) {
+                    logs::warn(&format!("Engel kaldirilamadi ({}): {}", ip, e));
+                }
                 logs::info(&format!(
                     "Engel suresi doldu (dry-run={}): {}",
                     record.dry_run, record
@@ -176,6 +205,18 @@ impl IpsEngine {
         }
 
         expired
+    }
+
+    /// Kapanista tum engelleri kaldir (firewall kurallarini temizle).
+    pub fn shutdown(&mut self) {
+        if self.blocked.is_empty() {
+            return;
+        }
+
+        if let Err(e) = self.firewall.unblock_all() {
+            logs::warn(&format!("Engeller temizlenemedi: {}", e));
+        }
+        self.blocked.clear();
     }
 }
 
@@ -210,7 +251,7 @@ mod tests {
         let pkt = packet([203, 0, 113, 5]);
 
         let record = engine
-            .handle_alarm(&pkt, "TEST")
+            .handle_alarm(&pkt, "TEST", Severity::Alert)
             .expect("engel kaydi bekleniyordu");
         assert!(record.dry_run);
         assert!(engine.is_blocked(&Ipv4Addr::new(203, 0, 113, 5)));
@@ -222,8 +263,8 @@ mod tests {
         let mut engine = engine_with(|_| {});
         let pkt = packet([203, 0, 113, 6]);
 
-        assert!(engine.handle_alarm(&pkt, "TEST").is_some());
-        assert!(engine.handle_alarm(&pkt, "TEST").is_none());
+        assert!(engine.handle_alarm(&pkt, "TEST", Severity::Alert).is_some());
+        assert!(engine.handle_alarm(&pkt, "TEST", Severity::Alert).is_none());
         assert_eq!(engine.blocked_count(), 1);
     }
 
@@ -242,7 +283,9 @@ mod tests {
             [127, 0, 0, 1],
         ] {
             assert!(
-                engine.handle_alarm(&packet(ip), "TEST").is_none(),
+                engine
+                    .handle_alarm(&packet(ip), "TEST", Severity::Alert)
+                    .is_none(),
                 "{:?} engellenmemeli",
                 ip
             );
@@ -256,9 +299,15 @@ mod tests {
             cfg.ips.max_blocked_ips = 2;
         });
 
-        assert!(engine.handle_alarm(&packet([203, 0, 113, 1]), "TEST").is_some());
-        assert!(engine.handle_alarm(&packet([203, 0, 113, 2]), "TEST").is_some());
-        assert!(engine.handle_alarm(&packet([203, 0, 113, 3]), "TEST").is_none());
+        assert!(engine
+            .handle_alarm(&packet([203, 0, 113, 1]), "TEST", Severity::Alert)
+            .is_some());
+        assert!(engine
+            .handle_alarm(&packet([203, 0, 113, 2]), "TEST", Severity::Alert)
+            .is_some());
+        assert!(engine
+            .handle_alarm(&packet([203, 0, 113, 3]), "TEST", Severity::Alert)
+            .is_none());
         assert_eq!(engine.blocked_count(), 2);
     }
 
@@ -269,7 +318,9 @@ mod tests {
         });
 
         let ip = Ipv4Addr::new(203, 0, 113, 9);
-        assert!(engine.handle_alarm(&packet([203, 0, 113, 9]), "TEST").is_some());
+        assert!(engine
+            .handle_alarm(&packet([203, 0, 113, 9]), "TEST", Severity::Alert)
+            .is_some());
 
         let expired = engine.tick();
         assert!(expired.contains(&ip));
@@ -282,7 +333,77 @@ mod tests {
             cfg.ips.enabled = false;
         });
 
-        assert!(engine.handle_alarm(&packet([203, 0, 113, 5]), "TEST").is_none());
+        assert!(engine
+            .handle_alarm(&packet([203, 0, 113, 5]), "TEST", Severity::Alert)
+            .is_none());
+        assert_eq!(engine.blocked_count(), 0);
+    }
+
+    #[test]
+    fn test_default_min_severity_blocks_only_alert() {
+        let mut engine = engine_with(|_| {});
+        let pkt = packet([203, 0, 113, 20]);
+
+        // Varsayilan esik ALERT: WARN engellenmemeli
+        assert!(engine
+            .handle_alarm(&pkt, "TEST WARN", Severity::Warn)
+            .is_none());
+        assert_eq!(engine.blocked_count(), 0);
+
+        // ALERT engellenmeli
+        assert!(engine
+            .handle_alarm(&pkt, "TEST ALERT", Severity::Alert)
+            .is_some());
+        assert_eq!(engine.blocked_count(), 1);
+    }
+
+    #[test]
+    fn test_min_severity_warn_blocks_warn() {
+        let mut engine = engine_with(|cfg| {
+            cfg.ips.min_block_severity = crate::config::PortSeverity::Warn;
+        });
+        assert_eq!(engine.min_block_severity(), Severity::Warn);
+
+        assert!(engine
+            .handle_alarm(&packet([203, 0, 113, 21]), "TEST WARN", Severity::Warn)
+            .is_some());
+        // INFO hala engellenmemeli
+        assert!(engine
+            .handle_alarm(&packet([203, 0, 113, 22]), "TEST INFO", Severity::Info)
+            .is_none());
+        assert_eq!(engine.blocked_count(), 1);
+    }
+
+    #[derive(Debug)]
+    struct FailingFirewall;
+
+    impl Firewall for FailingFirewall {
+        fn block(&mut self, _ip: Ipv4Addr, _reason: &str) -> Result<(), String> {
+            Err("test hatasi".to_string())
+        }
+
+        fn unblock(&mut self, _ip: Ipv4Addr) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn unblock_all(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn is_real(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn test_firewall_error_does_not_add_record() {
+        let cfg = IdsConfig::default();
+        let mut engine = IpsEngine::with_firewall(&cfg, Box::new(FailingFirewall));
+        assert!(!engine.dry_run());
+
+        assert!(engine
+            .handle_alarm(&packet([203, 0, 113, 30]), "TEST", Severity::Alert)
+            .is_none());
         assert_eq!(engine.blocked_count(), 0);
     }
 }

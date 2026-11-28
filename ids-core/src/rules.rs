@@ -8,7 +8,7 @@ use crate::config::{IdsConfig, PortSeverity};
 use crate::parser::{Packet, Protocol};
 
 // ───────── Önem Seviyesi ─────────
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(dead_code)]
 pub enum Severity {
     Info,
@@ -27,7 +27,7 @@ impl fmt::Display for Severity {
 }
 
 /// Yapılandırmadaki port önem derecesini kural motoruna çevir.
-fn severity_from_config(severity: PortSeverity) -> Severity {
+pub(crate) fn severity_from_config(severity: PortSeverity) -> Severity {
     match severity {
         PortSeverity::Alert => Severity::Alert,
         PortSeverity::Warn => Severity::Warn,

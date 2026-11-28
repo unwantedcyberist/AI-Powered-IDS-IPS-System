@@ -106,8 +106,9 @@ pub fn start_capture(
                             }
                         }
 
-                        // Alarm sonrası kaynak IP'yi IPS'e bildir (dry-run ise sadece loglar)
-                        ips.handle_alarm(&parsed, &rule_match.rule_name);
+                        // Alarm sonrasi kaynak IP'yi IPS'e bildir; yalnizca
+                        // min_block_severity ve uzerindeki alarmlar engellenir.
+                        ips.handle_alarm(&parsed, &rule_match.rule_name, rule_match.severity);
                     }
 
                     // Her 100 pakette durum bilgisi
@@ -131,6 +132,8 @@ pub fn start_capture(
     }
 
     println!();
+    // Kapanista gercek firewall kurallarini temizle.
+    ips.shutdown();
     logs::info(&format!(
         "Dinleme durduruldu. Ozet: {} paket islendi, {} alarm uretildi.",
         packet_count, alert_count
