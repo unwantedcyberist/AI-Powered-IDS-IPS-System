@@ -40,7 +40,7 @@ pub const DEFAULT_MAX_BLOCKED_IPS: usize = 10_000;
 
 // ───────── IPS (Engelleme) Yapılandırması ─────────
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct IpsConfig {
     pub enabled: bool,
     pub dry_run: bool,
@@ -74,6 +74,7 @@ impl Default for IpsConfig {
 
 // ───────── Eşik Yapılandırması ─────────
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ThresholdConfig {
     pub threshold: usize,
     pub window_secs: u64,
@@ -110,6 +111,7 @@ impl PortSeverity {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DangerousPortConfig {
     pub port: u16,
     pub description: String,
@@ -120,7 +122,7 @@ pub struct DangerousPortConfig {
 
 // ───────── Ana IDS Yapılandırması ─────────
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct IdsConfig {
     pub cooldown_secs: u64,
     pub icmp_flood: ThresholdConfig,
@@ -243,6 +245,12 @@ impl IdsConfig {
     pub fn validate(&mut self) -> Vec<String> {
         let defaults = IdsConfig::default();
         let mut warnings = Vec::new();
+
+        if self.cooldown_secs == 0 {
+            warnings.push(
+                "cooldown_secs 0; ayni IP ve kural icin alarm her pakette tekrarlanir".to_string(),
+            );
+        }
 
         Self::fix_threshold(
             &mut self.icmp_flood,
@@ -567,5 +575,49 @@ mod tests {
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().any(|w| w.contains("max_blocked_ips")));
         assert!(warnings.iter().any(|w| w.contains("block_duration_secs")));
+    }
+
+    #[test]
+    fn test_unknown_keys_rejected() {
+        // Yazim hatasi sessizce yutulmamali.
+        assert!(IdsConfig::from_toml_str("bilinmeyen_anahtar = 1").is_err());
+
+        assert!(
+            IdsConfig::from_toml_str(
+                r#"
+                    [ips]
+                    dry_run = true
+                    yanlis_alan = 5
+                "#,
+            )
+            .is_err()
+        );
+
+        assert!(
+            IdsConfig::from_toml_str(
+                r#"
+                    [[dangerous_ports]]
+                    port = 4444
+                    description = "x"
+                    yanlis = true
+                "#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_zero_cooldown_warns() {
+        let mut cfg = IdsConfig::from_toml_str("cooldown_secs = 0").expect("TOML parse basarisiz");
+        let warnings = cfg.validate();
+        assert!(warnings.iter().any(|w| w.contains("cooldown_secs")));
+    }
+
+    #[test]
+    fn test_shipped_config_parses_without_warnings() {
+        let mut cfg = IdsConfig::from_toml_str(include_str!("../config.toml"))
+            .expect("config.toml parse edilemedi");
+        let warnings = cfg.validate();
+        assert!(warnings.is_empty(), "config.toml uyarilari: {:?}", warnings);
     }
 }
