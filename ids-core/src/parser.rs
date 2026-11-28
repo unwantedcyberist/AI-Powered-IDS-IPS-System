@@ -84,8 +84,36 @@ pub fn parse_packet(raw: &[u8]) -> Result<Packet, ParseError> {
     }
 
     // 1. Ethernet Çerçevesi mi? (min 14 bayt, EtherType 0x0800 = IPv4)
-    if raw.len() >= 14 && raw[12] == 0x08 && raw[13] == 0x00 {
-        return parse_ipv4(&raw[14..]);
+    if raw.len() >= 14 {
+        let outer_type = u16::from_be_bytes([raw[12], raw[13]]);
+
+        if outer_type == 0x0800 {
+            return parse_ipv4(&raw[14..]);
+        }
+
+        // 802.1Q (0x8100) veya QinQ (0x88A8) etiketlerini atla (en fazla 2 etiket).
+        if outer_type == 0x8100 || outer_type == 0x88A8 {
+            let mut ether_type = outer_type;
+            let mut offset = 14;
+            let mut tags = 0;
+
+            while ether_type == 0x8100 || ether_type == 0x88A8 {
+                if tags == 2 {
+                    return Err(ParseError::UnsupportedEtherType(ether_type));
+                }
+                if raw.len() < offset + 4 {
+                    return Err(ParseError::TooShort("VLAN basligi"));
+                }
+                ether_type = u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]);
+                offset += 4;
+                tags += 1;
+            }
+
+            if ether_type == 0x0800 {
+                return parse_ipv4(&raw[offset..]);
+            }
+            return Err(ParseError::UnsupportedEtherType(ether_type));
+        }
     }
 
     // 2. Loopback Paketi mi? (Npcap DLT_NULL: ilk 4 bayt AF_INET = 2)
@@ -147,7 +175,34 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
     let src_ip = Ipv4Addr::new(data[12], data[13], data[14], data[15]);
     let dst_ip = Ipv4Addr::new(data[16], data[17], data[18], data[19]);
 
-    let transport_data = &data[ihl..];
+    let transport_data = {
+        // IPv4 total length (bayt 2-3). 0 veya basiz ise yakalanan uzunluga dus.
+        let total_len = u16::from_be_bytes([data[2], data[3]]) as usize;
+        let ip_end = if total_len >= ihl {
+            total_len.min(data.len())
+        } else {
+            data.len()
+        };
+
+        // Ilk fragment degilse transport basligi (port/bayrak) okunamaz.
+        let fragment_offset = u16::from_be_bytes([data[6], data[7]]) & 0x1FFF;
+        if fragment_offset != 0 {
+            return Ok(Packet {
+                src_ip,
+                dst_ip,
+                protocol,
+                src_port: None,
+                dst_port: None,
+                tcp_flags: None,
+                icmp_type: None,
+                icmp_code: None,
+                payload_len: data[ihl..ip_end].len(),
+            });
+        }
+
+        // Ethernet padding'ini dislamak icin IP total length ile sinirla.
+        &data[ihl..ip_end]
+    };
 
     let (src_port, dst_port) = match protocol {
         Protocol::TCP | Protocol::UDP => parse_ports(transport_data),
@@ -379,5 +434,101 @@ mod tests {
         let pkt = parse_packet(&raw).expect("UDP parse basarisiz");
         assert_eq!(pkt.protocol, Protocol::UDP);
         assert_eq!(pkt.payload_len, 5);
+    }
+
+    // ─── VLAN / Fragment / Padding Testleri ───
+
+    /// Ethernet + (istege bagli VLAN etiketleri) + IPv4 + TCP cercevesi kur.
+    fn build_tcp_frame(
+        vlan_tpids: &[u16],
+        total_len: u16,
+        tcp_payload: &[u8],
+        padding: usize,
+    ) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&[0xAA; 6]); // dst mac
+        pkt.extend_from_slice(&[0xBB; 6]); // src mac
+
+        for (i, tpid) in vlan_tpids.iter().enumerate() {
+            pkt.extend_from_slice(&tpid.to_be_bytes());
+            pkt.extend_from_slice(&(100 + i as u16).to_be_bytes()); // VLAN id
+        }
+
+        pkt.extend_from_slice(&[0x08, 0x00]); // EtherType = IPv4
+
+        // IPv4 basligi
+        pkt.push(0x45); // Version=4, IHL=5
+        pkt.push(0x00);
+        pkt.extend_from_slice(&total_len.to_be_bytes());
+        pkt.extend_from_slice(&[0x00, 0x00]); // Identification
+        pkt.extend_from_slice(&[0x40, 0x00]); // DF
+        pkt.push(64); // TTL
+        pkt.push(6); // TCP
+        pkt.extend_from_slice(&[0x00, 0x00]); // Checksum
+        pkt.extend_from_slice(&[192, 168, 1, 100]); // Src IP
+        pkt.extend_from_slice(&[10, 0, 0, 1]); // Dst IP
+
+        // TCP basligi (20 bayt)
+        pkt.extend_from_slice(&8080u16.to_be_bytes()); // Src port
+        pkt.extend_from_slice(&4444u16.to_be_bytes()); // Dst port
+        pkt.extend_from_slice(&[0x00; 4]); // Seq
+        pkt.extend_from_slice(&[0x00; 4]); // Ack
+        pkt.push(0x50); // Data offset = 5
+        pkt.push(0x10); // ACK
+        pkt.extend_from_slice(&[0x00; 6]); // Window + checksum + urgent
+
+        pkt.extend_from_slice(tcp_payload);
+        pkt.extend_from_slice(&vec![0xEE; padding]);
+        pkt
+    }
+
+    #[test]
+    fn test_vlan_tagged_packet_parsed() {
+        let raw = build_tcp_frame(&[0x8100], 44, &[0xDE, 0xAD, 0xBE, 0xEF], 0);
+        let pkt = parse_packet(&raw).expect("VLAN parse basarisiz");
+
+        assert_eq!(pkt.protocol, Protocol::TCP);
+        assert_eq!(pkt.src_port, Some(8080));
+        assert_eq!(pkt.dst_port, Some(4444));
+        assert!(pkt.tcp_flags.expect("TCP bayraklari yok").ack);
+    }
+
+    #[test]
+    fn test_qinq_double_tag_parsed() {
+        let raw = build_tcp_frame(&[0x88A8, 0x8100], 44, &[], 0);
+        let pkt = parse_packet(&raw).expect("QinQ parse basarisiz");
+        assert_eq!(pkt.dst_port, Some(4444));
+    }
+
+    #[test]
+    fn test_vlan_truncated_rejected() {
+        let mut raw = vec![0u8; 16];
+        raw[12] = 0x81;
+        raw[13] = 0x00;
+        assert!(parse_packet(&raw).is_err());
+    }
+
+    #[test]
+    fn test_non_first_fragment_has_no_ports() {
+        let mut raw = build_tcp_frame(&[], 44, &[0xDE, 0xAD, 0xBE, 0xEF], 0);
+        // IPv4 fragment offset = 1 (ilk fragment degil)
+        raw[14 + 6] = 0x00;
+        raw[14 + 7] = 0x01;
+
+        let pkt = parse_packet(&raw).expect("Fragment parse basarisiz");
+        assert_eq!(pkt.src_ip, Ipv4Addr::new(192, 168, 1, 100));
+        assert_eq!(pkt.protocol, Protocol::TCP);
+        // Ilk fragment olmadigi icin port/bayrak okunmamali.
+        assert_eq!(pkt.src_port, None);
+        assert_eq!(pkt.dst_port, None);
+        assert_eq!(pkt.tcp_flags, None);
+    }
+
+    #[test]
+    fn test_ethernet_padding_ignored() {
+        // total_len = 20 (IP) + 20 (TCP) + 4 (payload) = 44; 10 bayt padding eklenir.
+        let raw = build_tcp_frame(&[], 44, &[0xDE, 0xAD, 0xBE, 0xEF], 10);
+        let pkt = parse_packet(&raw).expect("Padding parse basarisiz");
+        assert_eq!(pkt.payload_len, 4);
     }
 }
