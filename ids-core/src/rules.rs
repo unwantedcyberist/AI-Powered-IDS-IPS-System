@@ -102,11 +102,16 @@ impl EvaluationResult {
 }
 
 // ───────── IP Bazlı Sayaç (Flood Tespiti) ─────────
+/// Spoof edilen kaynak IP'lerle bellek sisirmesini sinirlamak icin
+/// takip edilecek en fazla benzersiz kayit sayisi.
+const MAX_TRACKED_ENTRIES: usize = 100_000;
+
 #[derive(Debug)]
 struct FloodTracker {
     counts: HashMap<Ipv4Addr, Vec<Instant>>,
     threshold: usize,       // kaç paket = alarm
     window: Duration,       // kaç saniye içinde
+    max_entries: usize,     // en fazla takip edilen IP
 }
 
 impl FloodTracker {
@@ -115,11 +120,17 @@ impl FloodTracker {
             counts: HashMap::new(),
             threshold,
             window: Duration::from_secs(window_secs),
+            max_entries: MAX_TRACKED_ENTRIES,
         }
     }
 
     /// Bir IP'den gelen olayı kaydet, eşik aşıldıysa true dön
     fn record(&mut self, ip: Ipv4Addr) -> bool {
+        // Yeni IP ve kapasite doluysa kaydetme (bellek DoS korumasi).
+        if !self.counts.contains_key(&ip) && self.counts.len() >= self.max_entries {
+            return false;
+        }
+
         let now = Instant::now();
         let timestamps = self.counts.entry(ip).or_default();
 
@@ -181,6 +192,7 @@ struct PortScanTracker {
     /// (Kaynak IP, Hedef IP) → (hedef portlar listesi, zaman damgaları)
     scans: HashMap<(Ipv4Addr, Ipv4Addr), Vec<(u16, Instant)>>,
     threshold: PortScanThreshold,
+    max_entries: usize,
 }
 
 impl PortScanTracker {
@@ -188,6 +200,7 @@ impl PortScanTracker {
         Self {
             scans: HashMap::new(),
             threshold: PortScanThreshold::new(threshold, window_secs),
+            max_entries: MAX_TRACKED_ENTRIES,
         }
     }
 
@@ -195,13 +208,21 @@ impl PortScanTracker {
         Self {
             scans: HashMap::new(),
             threshold,
+            max_entries: MAX_TRACKED_ENTRIES,
         }
     }
 
     /// Bir IP çiftinin hedef portunu kaydet, eşik aşıldıysa true dön
     fn record(&mut self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, dst_port: u16) -> bool {
+        let key = (src_ip, dst_ip);
+
+        // Yeni IP cifti ve kapasite doluysa kaydetme (bellek DoS korumasi).
+        if !self.scans.contains_key(&key) && self.scans.len() >= self.max_entries {
+            return false;
+        }
+
         let now = Instant::now();
-        let entries = self.scans.entry((src_ip, dst_ip)).or_default();
+        let entries = self.scans.entry(key).or_default();
 
         // Zaman penceresi dışındakileri temizle
         entries.retain(|(_, t)| now.duration_since(*t) < self.threshold.window);
@@ -423,6 +444,13 @@ impl RuleEngine {
             return None;
         }
 
+        // Yalnizca ACK'siz paketler (SYN/NULL/FIN gibi baglanti denemeleri)
+        // sayilir. Kurulu bir baglantinin veri paketleri port tarama sayilmaz.
+        let flags = packet.tcp_flags?;
+        if flags.ack {
+            return None;
+        }
+
         let dst_port = packet.dst_port?;
 
         if self.port_scan_tracker.record(packet.src_ip, packet.dst_ip, dst_port) {
@@ -445,10 +473,9 @@ impl RuleEngine {
             return None;
         }
 
-        // Sadece Echo Request (Type 8) paketlerini say
-        if let Some(icmp_type) = packet.icmp_type
-            && icmp_type != 8
-        {
+        // Sadece Echo Request (Type 8) paketlerini say; tipi okunamayan
+        // (kesik) ICMP paketleri flood sayacina eklenmez.
+        if packet.icmp_type != Some(8) {
             return None;
         }
 
@@ -523,6 +550,20 @@ mod tests {
         }
     }
 
+    fn make_syn_packet_to_dst(src_ip: [u8; 4], dst_ip: [u8; 4], dst_port: u16) -> Packet {
+        Packet {
+            tcp_flags: Some(TcpFlags {
+                syn: true,
+                ack: false,
+                fin: false,
+                rst: false,
+                psh: false,
+                urg: false,
+            }),
+            ..make_tcp_packet_to_dst(src_ip, dst_ip, dst_port)
+        }
+    }
+
     fn make_icmp_packet(src_ip: [u8; 4]) -> Packet {
         Packet {
             src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
@@ -564,12 +605,12 @@ mod tests {
 
         // 4 farklı port → henüz alarm yok (temiz)
         for port in [22, 80, 443, 8080] {
-            let pkt = make_tcp_packet(src, port);
+            let pkt = make_syn_packet(src, port);
             assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
         }
 
         // 5. farklı port → alarm!
-        let pkt = make_tcp_packet(src, 3389);
+        let pkt = make_syn_packet(src, 3389);
         let result = engine.evaluate(&pkt);
         assert!(result.is_alarm());
         if let EvaluationResult::Alarm(m) = result {
@@ -654,18 +695,18 @@ mod tests {
 
         // Hedef A'ya 4 port tara
         for port in [21, 22, 23, 25] {
-            let pkt = make_tcp_packet_to_dst(src, dst_a, port);
+            let pkt = make_syn_packet_to_dst(src, dst_a, port);
             assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
         }
 
         // Hedef B'ye 4 port tara (farklı hedef, eşik 5 aşılmamalı)
         for port in [80, 443, 8080, 8000] {
-            let pkt = make_tcp_packet_to_dst(src, dst_b, port);
+            let pkt = make_syn_packet_to_dst(src, dst_b, port);
             assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
         }
 
         // Hedef A'ya 5. portu tara -> Şimdi alarm verilmeli!
-        let pkt = make_tcp_packet_to_dst(src, dst_a, 3389);
+        let pkt = make_syn_packet_to_dst(src, dst_a, 3389);
         assert!(engine.evaluate(&pkt).is_alarm());
     }
 
@@ -867,5 +908,72 @@ mod tests {
         if let EvaluationResult::Alarm(m) = result {
             assert!(m.rule_name.contains("SYN_FLOOD"));
         }
+    }
+
+    #[test]
+    fn test_port_scan_ignores_acked_traffic() {
+        // Kurulu bağlantı verisi (ACK'li) farklı portlara gitse de tarama sayılmaz.
+        let mut engine = RuleEngine::with_thresholds(50, 10, 3, 10, 100, 10);
+        let src = [192, 168, 1, 77];
+
+        for port in [1000, 1001, 1002, 1003, 1004] {
+            let pkt = make_syn_ack_packet(src, port);
+            assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
+        }
+    }
+
+    #[test]
+    fn test_icmp_flood_ignores_non_echo() {
+        // Echo Reply (type 0) ve tipi okunamayan ICMP flood sayılmamalı.
+        let mut engine = RuleEngine::with_thresholds(3, 10, 10, 10, 100, 10);
+        let src = [10, 0, 0, 88];
+
+        for _ in 0..10 {
+            let mut pkt = make_icmp_packet(src);
+            pkt.icmp_type = Some(0); // Echo Reply
+            assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
+
+            let mut unknown = make_icmp_packet(src);
+            unknown.icmp_type = None;
+            assert_eq!(engine.evaluate(&unknown), EvaluationResult::Clean);
+        }
+    }
+
+    #[test]
+    fn test_flood_tracker_entry_cap() {
+        // Spoof edilen benzersiz IP'ler kapasiteyi aşınca yeni kayıt eklenmemeli.
+        let mut tracker = FloodTracker {
+            counts: HashMap::new(),
+            threshold: 1,
+            window: Duration::from_secs(10),
+            max_entries: 2,
+        };
+
+        assert!(tracker.record(Ipv4Addr::new(203, 0, 113, 1)));
+        assert!(tracker.record(Ipv4Addr::new(203, 0, 113, 2)));
+        assert!(!tracker.record(Ipv4Addr::new(203, 0, 113, 3)));
+        assert_eq!(tracker.count(&Ipv4Addr::new(203, 0, 113, 3)), 0);
+        assert_eq!(tracker.counts.len(), 2);
+    }
+
+    #[test]
+    fn test_port_scan_tracker_entry_cap() {
+        let mut tracker = PortScanTracker {
+            scans: HashMap::new(),
+            threshold: PortScanThreshold::new(1, 10),
+            max_entries: 1,
+        };
+
+        assert!(tracker.record(
+            Ipv4Addr::new(203, 0, 113, 1),
+            Ipv4Addr::new(10, 0, 0, 1),
+            80
+        ));
+        assert!(!tracker.record(
+            Ipv4Addr::new(203, 0, 113, 2),
+            Ipv4Addr::new(10, 0, 0, 2),
+            80
+        ));
+        assert_eq!(tracker.scans.len(), 1);
     }
 }

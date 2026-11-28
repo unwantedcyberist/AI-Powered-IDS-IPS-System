@@ -218,7 +218,10 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
             protocol: parser::Protocol::TCP,
             src_port: Some(45000),
             dst_port: Some(port),
-            tcp_flags: None,
+            tcp_flags: Some(parser::TcpFlags {
+                syn: true, ack: false, fin: false,
+                rst: false, psh: false, urg: false,
+            }),
             icmp_type: None,
             icmp_code: None,
             payload_len: 0,
