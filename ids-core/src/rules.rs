@@ -415,7 +415,13 @@ impl RuleEngine {
             {
                 continue;
             }
-            self.cooldowns.insert(cooldown_key, now);
+            // Cooldown tablosunu da sinirla; spoof edilen benzersiz IP'ler
+            // bellegi sinirsiz buyutmesin.
+            if self.cooldowns.len() < MAX_TRACKED_ENTRIES
+                || self.cooldowns.contains_key(&cooldown_key)
+            {
+                self.cooldowns.insert(cooldown_key, now);
+            }
             return EvaluationResult::Alarm(rule_match);
         }
 
