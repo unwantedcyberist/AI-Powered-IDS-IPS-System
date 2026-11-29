@@ -30,6 +30,10 @@ cargo build
 cargo run -- --list                 # arayüzleri listele
 cargo run -- -i 3                   # 3 numaralı arayüzde dinle (dry-run)
 cargo run -- -i 3 -c config.toml    # özel yapılandırma
+cargo run -- -i 3 -f "tcp or icmp"  # BPF filtresi ile dinle
+cargo run -- -i "\\Device\\NPF_{...}"  # arayüzü adıyla seç
+cargo run -- --check-config         # config.toml'u doğrula
+cargo run -- --version              # sürüm
 cargo run -- --test                 # sahte paketlerle kendi kendini test et
 cargo test                          # birim testleri
 ```
@@ -83,7 +87,7 @@ Akış: `main` → `config` → `RuleEngine` + `IpsEngine` → `sniffer` →
 
 ## Test
 
-- `cargo test`: 70 birim testi (parser, CIDR, config, kurallar, IPS, firewall)
+- `cargo test`: 73 birim testi (parser, CIDR, config, kurallar, IPS, firewall)
 - `cargo run -- --test`: Test 1–13 uçtan uca senaryolar
 - Kali ile saldırı testi: [`docs/kali-test.md`](docs/kali-test.md)
 
@@ -91,11 +95,15 @@ Akış: `main` → `config` → `RuleEngine` + `IpsEngine` → `sniffer` →
 
 - Yalnızca IPv4; IPv6 ve ARP tespiti yok.
 - Firewall kuralı yalnızca **gelen** trafiği engeller (`dir=in`).
-- Engeller kalıcı değildir; uygulama kapanınca temizlenir, çökme sonrası
-  `IDS_BLOCK_*` kuralları elle silinmelidir.
+- Engeller kalıcı değildir; uygulama kapanınca temizlenir. Çökme sonrası
+  kalan `IDS_BLOCK_*` kuralları bir sonraki gerçek mod başlangıcında otomatik
+  silinir, ancak aynı anda tek örnek çalıştırılmalıdır.
 - Kaynak IP sahteleme (spoofing) engellemeyi atlatabilir.
-- Yakalama tek iş parçacığında çalışır; yüksek trafikte paket kaybı olabilir.
+- Yakalama tek iş parçacığında çalışır; yüksek trafikte paket kaybı olabilir
+  (`pcap istatistik` satırından izlenebilir).
 - `max_blocked_ips` çok yüksekse her IP için ayrı `netsh` çağrısı sistemi yavaşlatır.
+- `ids.log` 10 MB'a ulaşınca `ids.log.<zaman>` olarak döndürülür; eski dosyalar
+  otomatik silinmez.
 
 ## Lisans
 

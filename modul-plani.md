@@ -30,7 +30,7 @@ ids-project/
 
 | Modül | Sorumluluk |
 |-------|------------|
-| `main.rs` | Argümanları çözer (`--list`, `-i`, `-c`, `--test`, `--enforce`), motorları kurar, test senaryolarını çalıştırır. |
+| `main.rs` | Argümanları çözer (`--list`, `-i`, `-c`, `-f`, `--test`, `--enforce`, `--check-config`, `--version`), motorları kurar, test senaryolarını çalıştırır. |
 | `config.rs` | `config.toml`'u okur; eşikler, beyaz liste, zararlı portlar ve `[ips]` ayarlarını doğrular. Bilinmeyen anahtar hatadır. |
 | `cidr.rs` | `a.b.c.d/prefix` çözümleme; tam IP + CIDR eşleştirme. |
 | `parser.rs` | Ethernet, 802.1Q/QinQ, loopback ve ham IPv4'ü `Packet`'a çevirir; fragment ve padding farkındadır. |
@@ -57,7 +57,7 @@ main
 ## Kalan İşler
 
 1. Gerçek `--enforce` denemesi (yönetici + test ağı).
-2. Başlangıçta yetim `IDS_BLOCK_*` kurallarını temizleme.
-3. IPv6 ve ARP desteği; yalnızca gelen trafik yerine çift yönlü engelleme.
-4. Log rotation ve yapılandırılabilir log yolu.
-5. Spoofing'e karşı ek doğrulama (TTL / akış takibi) ve alarm hız sınırı.
+2. IPv6 ve ARP desteği; yalnızca gelen trafik yerine çift yönlü engelleme.
+3. Yapılandırılabilir log yolu (10 MB rotation hazır, eski dosyalar silinmiyor).
+4. Spoofing'e karşı ek doğrulama (TTL / akış takibi) ve alarm hız sınırı.
+5. Çok iş parçacıklı yakalama / yüksek trafik performansı.
