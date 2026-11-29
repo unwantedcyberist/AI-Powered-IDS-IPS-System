@@ -15,12 +15,16 @@ struct CliOptions {
     config_path: Option<String>,
     /// Gercek firewall kurallarini acan bayrak (varsayilan kapali).
     enforce: bool,
+    /// Istege bagli BPF yakalama filtresi (ornek: "tcp or icmp").
+    filter: Option<String>,
 }
 
 enum CliMode {
     List,
-    Interface(usize),
+    Interface(String),
     Test,
+    CheckConfig,
+    Version,
     Help,
 }
 
@@ -28,6 +32,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut mode: Option<CliMode> = None;
     let mut config_path: Option<String> = None;
     let mut enforce = false;
+    let mut filter: Option<String> = None;
     let mut i = 1;
 
     while i < args.len() {
@@ -35,15 +40,27 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--list" | "-l" => mode = Some(CliMode::List),
             "--test" | "-t" => mode = Some(CliMode::Test),
             "--help" | "-h" => mode = Some(CliMode::Help),
+            "--version" | "-V" => mode = Some(CliMode::Version),
+            "--check-config" => mode = Some(CliMode::CheckConfig),
             "--enforce" => enforce = true,
             "--interface" | "-i" => {
                 let val = args
                     .get(i + 1)
-                    .ok_or_else(|| "Kullanim: ids_core -i <arayuz_numarasi>".to_string())?;
-                let idx = val
-                    .parse::<usize>()
-                    .map_err(|_| format!("Gecersiz arayuz numarasi: {}", val))?;
-                mode = Some(CliMode::Interface(idx));
+                    .ok_or_else(|| "Kullanim: ids_core -i <arayuz_no|arayuz_adi>".to_string())?;
+                if val.trim().is_empty() {
+                    return Err("Arayuz numarasi veya adi bos olamaz.".to_string());
+                }
+                mode = Some(CliMode::Interface(val.clone()));
+                i += 1;
+            }
+            "--filter" | "-f" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Kullanim: ids_core -i <arayuz> --filter <bpf>".to_string())?;
+                if val.trim().is_empty() {
+                    return Err("BPF filtresi bos olamaz.".to_string());
+                }
+                filter = Some(val.clone());
                 i += 1;
             }
             "--config" | "-c" => {
@@ -64,6 +81,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         mode: mode.unwrap_or(CliMode::Help),
         config_path,
         enforce,
+        filter,
     })
 }
 
@@ -74,10 +92,13 @@ fn print_help() {
     println!();
     println!("Kullanim:");
     println!("  cargo run -- --list                    Ag arayuzlerini listele");
-    println!("  cargo run -- -i <arayuz_no>            Belirtilen arayuzde dinle");
+    println!("  cargo run -- -i <no|isim>              Arayuzde dinle (dry-run)");
     println!("  cargo run -- -i <no> -c <config.toml>  Ozel yapilandirma ile dinle");
-    println!("  cargo run -- -i <no> --enforce          Gercek firewall engellemesi (dikkat!)");
+    println!("  cargo run -- -i <no> -f <bpf>          BPF filtresi (or. \"tcp or icmp\")");
+    println!("  cargo run -- -i <no> --enforce         Gercek firewall engellemesi (dikkat!)");
     println!("  cargo run -- --test                    Sahte paketlerle test et");
+    println!("  cargo run -- --check-config            Yapilandirmayi dogrula");
+    println!("  cargo run -- --version                 Surum bilgisini yaz");
     println!();
     println!("Not: --enforce olmadan hicbir firewall kurali yazilmaz.");
     println!("     Ayrica config'te ips.dry_run = false olmalidir.");
@@ -88,10 +109,6 @@ fn print_help() {
 }
 
 fn main() {
-    logs::info("========================================");
-    logs::info("   IDS - Ag Saldiri Tespit Sistemi");
-    logs::info("========================================");
-
     let args: Vec<String> = env::args().collect();
     let opts = match parse_args(&args) {
         Ok(o) => o,
@@ -102,6 +119,16 @@ fn main() {
         }
     };
 
+    // Surum sorgusu banner ve log dosyasi olmadan yalnizca surumu yazsin.
+    if matches!(opts.mode, CliMode::Version) {
+        println!("ids_core {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    logs::info("========================================");
+    logs::info("   IDS - Ag Saldiri Tespit Sistemi");
+    logs::info("========================================");
+
     let cfg_path = config::IdsConfig::resolve_path(opts.config_path.as_deref());
 
     if opts.enforce && !matches!(opts.mode, CliMode::Interface(_)) {
@@ -110,11 +137,11 @@ fn main() {
 
     match opts.mode {
         CliMode::List => sniffer::list_interfaces(),
-        CliMode::Interface(index) => {
-            let Some(device) = sniffer::get_interface(index) else {
+        CliMode::Interface(spec) => {
+            let Some(device) = sniffer::resolve_interface(&spec) else {
                 logs::warn(&format!(
-                    "Gecersiz arayuz numarasi ({})! Once --list ile kontrol et.",
-                    index
+                    "Gecersiz arayuz ({}). Once --list ile numara veya adi kontrol et.",
+                    spec
                 ));
                 process::exit(1);
             };
@@ -142,7 +169,9 @@ fn main() {
                 ips.dry_run(),
                 ips.min_block_severity()
             ));
-            if let Err(err) = sniffer::start_capture(device, &mut engine, &mut ips) {
+            if let Err(err) =
+                sniffer::start_capture(device, &mut engine, &mut ips, opts.filter.as_deref())
+            {
                 logs::alert(&err);
                 process::exit(1);
             }
@@ -150,6 +179,12 @@ fn main() {
         CliMode::Test => {
             run_tests(&cfg_path);
         }
+        CliMode::CheckConfig => {
+            if !check_config(&cfg_path) {
+                process::exit(1);
+            }
+        }
+        CliMode::Version => unreachable!("surum main basinda ele alinir"),
         CliMode::Help => print_help(),
     }
 }
@@ -173,6 +208,51 @@ fn build_firewall(cfg: &config::IdsConfig, enforce: bool) -> Box<dyn firewall::F
          Durdurmak icin Ctrl+C.",
     );
     Box::new(firewall::NetshFirewall::new())
+}
+
+/// `--check-config`: dosyayi oku, dogrula ve uyarilari yaz.
+/// Parse/okuma hatasinda false doner.
+fn check_config(path: &std::path::Path) -> bool {
+    if !path.exists() {
+        logs::alert(&format!("Yapilandirma bulunamadi: {}", path.display()));
+        return false;
+    }
+
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            logs::alert(&format!(
+                "Yapilandirma okunamadi ({}): {}",
+                path.display(),
+                e
+            ));
+            return false;
+        }
+    };
+
+    match config::IdsConfig::from_toml_str(&content) {
+        Ok(mut cfg) => {
+            let warnings = cfg.validate();
+            for warning in &warnings {
+                logs::warn(warning);
+            }
+
+            if warnings.is_empty() {
+                logs::info(&format!("Yapilandirma gecerli: {}", path.display()));
+            } else {
+                logs::warn(&format!(
+                    "Yapilandirma {} uyari ile gecerli: {}",
+                    path.display(),
+                    warnings.len()
+                ));
+            }
+            true
+        }
+        Err(e) => {
+            logs::alert(&format!("Yapilandirma hatasi ({}): {}", path.display(), e));
+            false
+        }
+    }
 }
 
 fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor...");
