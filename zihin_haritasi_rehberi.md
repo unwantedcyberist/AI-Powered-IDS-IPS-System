@@ -30,7 +30,7 @@ Ağ Güvenlik Sistemimizi bir **Havalimanı Güvenlik Noktası** gibi düşüneb
                                Ekrana renkli yazar, ids.log dosyasına saat/tarih ile kaydeder.
                                   │
                                   ▼
-                            5. 🛑 ÖNLEME / IPS (Güvenlik Müdahalesi)
+                            5. 🛑 ÖNLEME / IPS (Güvenlik Müdahalesi) [TAMAMLANDI ✅]
                                Şüpheli IP'yi Windows Güvenlik Duvarı ile engeller (Kapıyı kilitler).
 ```
 
@@ -51,10 +51,11 @@ Ağ Güvenlik Sistemimizi bir **Havalimanı Güvenlik Noktası** gibi düşüneb
 
 3. **Rules (Tespit Kuralları)**
    - **Görevi:** Parse edilmiş paketi kurallarla karşılaştırır.
-   - **İlk Kurallarımız:**
+   - **Kurallarımız:**
      - **SYN Flood / Port Scan:** Bir IP çok kısa sürede çok fazla bağlantı isteği atıyor mu?
      - **Ping Flood (ICMP):** Ağ trafiğini boğacak kadar çok ping var mı?
      - **Zararlı Port Taraması:** 4444 (Metasploit), 31337 (Back Orifice) gibi bilinen zararlı portlara erişim var mı?
+     - **ARP / ND Spoof:** Aynı IP 60 sn içinde farklı MAC ile görülürse `ARP_SPOOF` / `ND_SPOOF` alarmı üretilir.
 
 4. **Logs (Kayıt ve Bildirim) — [TAMAMLANDI ✅]**
    - **Görevi:** Olayları renkli konsol çıktısı (`INFO`, `WARN`, `ALERT`) ve kalıcı `ids.log` dosyasına işler.
@@ -63,9 +64,9 @@ Ağ Güvenlik Sistemimizi bir **Havalimanı Güvenlik Noktası** gibi düşüneb
 
 ### 🔴 Önleme (IPS) Bileşeni
 
-5. **Önleme (IPS - IP Engelleme)**
+5. **Önleme (IPS - IP Engelleme) — [TAMAMLANDI ✅]**
    - **Görevi:** IDS sadece uyarır ("Alarm çalıyor!"). IPS ise aksiyon alır ("Saldırganın kapısını kilitledim").
-   - **Nasıl Yapılır:** Zararlı bir IP tespit edildiğinde Windows Firewall'a dinamik bir kural eklenerek o IP'den gelen tüm trafik kesilir.
+   - **Nasıl Yapılır:** Zararlı bir IP tespit edildiğinde Windows Firewall'a dinamik bir kural eklenerek o IP ile gelen ve giden tüm trafik kesilir (in+out).
 
 ---
 
@@ -85,11 +86,11 @@ Aşamalı, her adımda test ederek ve git commit atarak ilerleyeceğiz:
 
 ```mermaid
 flowchart TD
-    A["Adım 1: logs modülü ✅ (Bitti)"] --> B["Adım 2: parser modülü\n(Ham veriyi struct'a dönüştürme)"]
-    B --> C["Adım 3: rules modülü\n(İlk kural kontrol algoritmaları)"]
-    C --> D["Adım 4: sniffer modülü\n(Npcap ile canlı ağ dinleme)"]
-    D --> E["Adım 5: Yapılandırma & main entegrasyonu"]
-    E --> F["Adım 6: Test & IPS (Engelleme mekanizması)"]
+    A["Adım 1: logs ✅"] --> B["Adım 2: parser ✅\n(Ham veriyi struct'a dönüştürme)"]
+    B --> C["Adım 3: rules ✅\n(Kural kontrol algoritmaları)"]
+    C --> D["Adım 4: sniffer ✅\n(Npcap ile canlı ağ dinleme)"]
+    D --> E["Adım 5: config & main ✅"]
+    E --> F["Adım 6: test & IPS ✅"]
 ```
 
 > [!NOTE]
@@ -97,8 +98,8 @@ flowchart TD
 
 ---
 
-## User Review Required
+## Durum
 
-> [!IMPORTANT]
-> - `parser` modülünü ayrı bir dosya (`src/parser.rs`) olarak mı oluşturalım, yoksa `sniffer` içine mi dahil edelim? (Haritanızdaki gibi ayrı `parser.rs` olması daha modüler ve test edilebilir bir yapı sunar.)
-> - Bir sonraki kodlama adımına `parser` modülü ile geçmeye onay veriyor musunuz?
+> [!NOTE]
+> Tüm adımlar tamamlandı; `parser` ayrı bir `src/parser.rs` modülü olarak yazıldı.
+> `cargo test` ile 93 birim testi, `cargo run -- --test` ile Test 1-15 geçiyor.
