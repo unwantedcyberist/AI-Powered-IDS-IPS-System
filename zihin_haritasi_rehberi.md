@@ -73,7 +73,7 @@ Ağ Güvenlik Sistemimizi bir **Havalimanı Güvenlik Noktası** gibi düşüneb
 ### ⚪ Destek Bileşenleri
 
 6. **Yapılandırma (Config)**
-   - **Görevi:** Hangi ağ kartının dinleneceği, eşik değerleri (örn: saniyede kaç ping alarm verecek?) gibi ayarları `config.toml` dosyasından okur.
+   - **Görevi:** Eşik değerleri (örn: saniyede kaç ping alarm verecek?), beyaz liste/CIDR, zararlı portlar, log yolu ve IPS ayarlarını `config.toml` dosyasından okur. Dinlenecek ağ arayüzü config'ten değil, CLI'dan (`-i <arayuz>`) seçilir.
 
 7. **Test (Kendi Ağında Deneme)**
    - **Görevi:** Sistemi geliştirdikten sonra kendi makinemizden sahte saldırı paketleri üreterek (örn: ping veya port taraması) sistemin doğru alarm verdiğini test etmek.
