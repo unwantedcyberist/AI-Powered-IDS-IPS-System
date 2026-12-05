@@ -306,6 +306,51 @@ impl ArpTracker {
     }
 }
 
+// ───────── IPv6 Neighbor Discovery (ND) Sahteleme Takipçisi ─────────
+/// Ayni IPv6 adresini birden fazla MAC adresiyle gormeyi tespit eder (NA/NS).
+#[derive(Debug)]
+struct NdTracker {
+    /// IP → (MAC → ilk gorulme zamani)
+    seen: HashMap<IpAddr, HashMap<MacAddr, Instant>>,
+    window: Duration,
+    max_entries: usize,
+}
+
+impl NdTracker {
+    fn new(window_secs: u64) -> Self {
+        Self {
+            seen: HashMap::new(),
+            window: Duration::from_secs(window_secs),
+            max_entries: MAX_TRACKED_ENTRIES,
+        }
+    }
+
+    /// ND gonderimini kaydet (sender_mac varsa). Ayni IP farkli bir MAC ile gorulduyse true don.
+    fn record(&mut self, ip: IpAddr, mac: Option<MacAddr>) -> bool {
+        let Some(mac) = mac else {
+            return false;
+        };
+        if !self.seen.contains_key(&ip) && self.seen.len() >= self.max_entries {
+            return false;
+        }
+
+        let now = Instant::now();
+        let macs = self.seen.entry(ip).or_default();
+        macs.retain(|_, t| now.duration_since(*t) < self.window);
+        macs.insert(mac, now);
+
+        macs.len() > 1
+    }
+
+    fn cleanup(&mut self, now: Instant) {
+        let window = self.window;
+        self.seen.retain(|_, macs| {
+            macs.retain(|_, t| now.duration_since(*t) < window);
+            !macs.is_empty()
+        });
+    }
+}
+
 // ───────── Kural Motoru ─────────
 #[derive(Debug)]
 pub struct RuleEngine {
@@ -313,12 +358,17 @@ pub struct RuleEngine {
     syn_flood_tracker: FloodTracker,
     port_scan_tracker: PortScanTracker,
     arp_tracker: ArpTracker,
+    nd_tracker: NdTracker,
     cooldowns: HashMap<(IpAddr, String), Instant>,
     whitelist: IpMatcher,
     dangerous_ports: Vec<(u16, String, Severity)>,
     last_cleanup: Instant,
     pub cooldown_duration: Duration,
     cleanup_interval: Duration,
+    /// Saniyede max alarm sayisi (0 = sinirsiz)
+    alarm_rate_limit: usize,
+    /// Alarm rate limiting icin zaman damgalari
+    alarm_timestamps: Vec<Instant>,
 }
 
 impl Default for RuleEngine {
@@ -351,6 +401,7 @@ impl RuleEngine {
                 config.port_scan.window_secs,
             ),
             arp_tracker: ArpTracker::new(60),
+            nd_tracker: NdTracker::new(60),
             cooldowns: HashMap::new(),
             whitelist: config.parse_whitelist(),
             dangerous_ports: config
@@ -363,6 +414,8 @@ impl RuleEngine {
             last_cleanup: Instant::now(),
             cooldown_duration: Duration::from_secs(config.cooldown_secs),
             cleanup_interval: Duration::from_secs(10),
+            alarm_rate_limit: config.alarm_rate_limit,
+            alarm_timestamps: Vec::new(),
         }
     }
 
@@ -428,6 +481,7 @@ impl RuleEngine {
         self.syn_flood_tracker.cleanup(now);
         self.port_scan_tracker.cleanup(now);
         self.arp_tracker.cleanup(now);
+        self.nd_tracker.cleanup(now);
         let cooldown_dur = self.cooldown_duration;
         self.cooldowns.retain(|_, last_time| {
             now.duration_since(*last_time) < cooldown_dur
@@ -435,7 +489,7 @@ impl RuleEngine {
     }
 
     /// Paketi tüm kurallara karşı değerlendir
-    /// Sonuç: Alarm(RuleMatch), Suppressed (cooldown bastırdı) veya Clean (temiz)
+    /// Sonuç: Alarm(RuleMatch), Suppressed (cooldown bastirdi) veya Clean (temiz)
     pub fn evaluate(&mut self, packet: &Packet) -> EvaluationResult {
         let now = Instant::now();
 
@@ -458,8 +512,9 @@ impl RuleEngine {
         let scan = self.check_port_scan(packet).map(|m| ("PORT_SCAN".to_string(), m));
         let icmp = self.check_icmp_flood(packet).map(|m| ("ICMP_FLOOD".to_string(), m));
         let arp = self.check_arp_spoof(packet).map(|m| ("ARP_SPOOF".to_string(), m));
+        let nd = self.check_nd_spoof(packet).map(|m| ("ND_SPOOF".to_string(), m));
 
-        let matches: Vec<(String, RuleMatch)> = [dangerous, syn, scan, icmp, arp]
+        let matches: Vec<(String, RuleMatch)> = [dangerous, syn, scan, icmp, arp, nd]
             .into_iter()
             .flatten()
             .collect();
@@ -476,6 +531,17 @@ impl RuleEngine {
             {
                 continue;
             }
+
+            // Alarm rate limiting: son 1 saniyedeki alarm sayisini kontrol et
+            if self.alarm_rate_limit > 0 {
+                self.alarm_timestamps
+                    .retain(|t| now.duration_since(*t) < Duration::from_secs(1));
+                if self.alarm_timestamps.len() >= self.alarm_rate_limit {
+                    return EvaluationResult::Suppressed;
+                }
+                self.alarm_timestamps.push(now);
+            }
+
             // Cooldown tablosunu da sinirla; spoof edilen benzersiz IP'ler
             // bellegi sinirsiz buyutmesin.
             if self.cooldowns.len() < MAX_TRACKED_ENTRIES
@@ -483,6 +549,7 @@ impl RuleEngine {
             {
                 self.cooldowns.insert(cooldown_key, now);
             }
+
             return EvaluationResult::Alarm(rule_match);
         }
 
@@ -605,6 +672,40 @@ impl RuleEngine {
         }
         None
     }
+
+    // ─── Kural 6: IPv6 ND Sahteleme (Spoofing) ───
+    fn check_nd_spoof(&mut self, packet: &Packet) -> Option<RuleMatch> {
+        let nd = packet.nd?;
+        if packet.protocol != Protocol::ICMPv6 {
+            return None;
+        }
+
+        let (tracked_ip, mac) = match nd.icmp_type {
+            // Neighbor Solicitation: kaynak IP -> sender_mac
+            135 if !packet.src_ip.is_unspecified() => (packet.src_ip, nd.sender_mac?),
+            // Neighbor Advertisement: target_ip -> target_mac
+            136 => {
+                let target_ip = IpAddr::V6(nd.target_ip?);
+                if target_ip.is_unspecified() {
+                    return None;
+                }
+                (target_ip, nd.target_mac?)
+            }
+            _ => return None,
+        };
+
+        if self.nd_tracker.record(tracked_ip, Some(mac)) {
+            return Some(RuleMatch {
+                rule_name: format!(
+                    "ND_SPOOF: {} adresi birden fazla MAC ile goruldu (son MAC {})",
+                    tracked_ip, mac
+                ),
+                severity: Severity::Warn,
+                packet: packet.clone(),
+            });
+        }
+        None
+    }
 }
 
 // ───────── Birim Testleri ─────────
@@ -627,6 +728,7 @@ mod tests {
             icmp_code: None,
             payload_len: 0,
             arp: None,
+            nd: None,
         }
     }
 
@@ -642,6 +744,7 @@ mod tests {
             icmp_code: None,
             payload_len: 0,
             arp: None,
+            nd: None,
         }
     }
 
@@ -671,6 +774,7 @@ mod tests {
             icmp_code: Some(0),
             payload_len: 64,
             arp: None,
+            nd: None,
         }
     }
 
@@ -857,6 +961,7 @@ mod tests {
             icmp_code: None,
             payload_len: 0,
             arp: None,
+            nd: None,
         }
     }
 
@@ -872,6 +977,7 @@ mod tests {
             icmp_code: None,
             payload_len: 0,
             arp: None,
+            nd: None,
         }
     }
 
@@ -1093,6 +1199,7 @@ mod tests {
                 target_mac: MacAddr([0x00; 6]),
                 operation: 2,
             }),
+            nd: None,
         }
     }
 
@@ -1146,5 +1253,57 @@ mod tests {
         if let EvaluationResult::Alarm(m) = result {
             assert!(m.rule_name.contains("ICMP_FLOOD"));
         }
+    }
+
+    #[test]
+    fn test_nd_spoof_detected() {
+        use std::net::Ipv6Addr;
+        let mut engine = RuleEngine::new();
+        let target_v6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+
+        let make_na = |mac: [u8; 6]| Packet {
+            src_ip: IpAddr::V6(target_v6),
+            dst_ip: IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)),
+            protocol: Protocol::ICMPv6,
+            src_port: None,
+            dst_port: None,
+            tcp_flags: None,
+            icmp_type: Some(136),
+            icmp_code: Some(0),
+            payload_len: 24,
+            arp: None,
+            nd: Some(crate::parser::NdInfo {
+                icmp_type: 136,
+                target_ip: Some(target_v6),
+                sender_mac: None,
+                target_mac: Some(MacAddr(mac)),
+                flags: 0x60,
+            }),
+        };
+
+        assert_eq!(engine.evaluate(&make_na([0x11; 6])), EvaluationResult::Clean);
+
+        let result = engine.evaluate(&make_na([0x22; 6]));
+        assert!(result.is_alarm());
+        if let EvaluationResult::Alarm(m) = result {
+            assert!(m.rule_name.contains("ND_SPOOF"));
+            assert_eq!(m.severity, Severity::Warn);
+        }
+    }
+
+    #[test]
+    fn test_alarm_rate_limit_only_limits_alarms() {
+        let mut cfg = IdsConfig::default();
+        cfg.alarm_rate_limit = 1;
+        let mut engine = RuleEngine::from_config(&cfg);
+
+        let evil1 = make_tcp_packet([10, 0, 0, 1], 4444);
+        let evil2 = make_tcp_packet([10, 0, 0, 2], 4444);
+        let clean = make_tcp_packet([10, 0, 0, 3], 80);
+
+        assert!(engine.evaluate(&evil1).is_alarm());
+        assert_eq!(engine.evaluate(&evil2), EvaluationResult::Suppressed);
+        // Temiz paketler rate limit nedeniyle bastirilmamali
+        assert_eq!(engine.evaluate(&clean), EvaluationResult::Clean);
     }
 }

@@ -132,6 +132,10 @@ pub struct IdsConfig {
     pub whitelist: Vec<String>,
     pub dangerous_ports: Vec<DangerousPortConfig>,
     pub ips: IpsConfig,
+    /// Log dosyasi yolu (varsayilan: "ids.log")
+    pub log_path: String,
+    /// Saniyede max alarm sayisi (0 = sinirsiz)
+    pub alarm_rate_limit: usize,
 }
 
 impl Default for IdsConfig {
@@ -160,6 +164,8 @@ impl Default for IdsConfig {
                 })
                 .collect(),
             ips: IpsConfig::default(),
+            log_path: "ids.log".to_string(),
+            alarm_rate_limit: 0,
         }
     }
 }
@@ -292,6 +298,11 @@ impl IdsConfig {
             warnings.push(
                 "ips: block_duration_secs 0; engeller aninda duser (dry-run olsa bile)".to_string(),
             );
+        }
+
+        if self.log_path.trim().is_empty() {
+            self.log_path = "ids.log".to_string();
+            warnings.push("log_path bos olamaz; varsayilan 'ids.log' kullanildi".to_string());
         }
 
         warnings

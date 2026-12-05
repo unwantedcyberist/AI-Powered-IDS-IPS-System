@@ -1,11 +1,30 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use chrono::Local;
 use colored::*;
 
 /// Tek log dosyasi icin ust boyut (10 MB).
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
-const LOG_PATH: &str = "ids.log";
+const DEFAULT_LOG_PATH: &str = "ids.log";
+
+static LOG_PATH: LazyLock<Mutex<PathBuf>> = LazyLock::new(|| Mutex::new(PathBuf::from(DEFAULT_LOG_PATH)));
+
+/// Log dosyasi yolunu ayarla (config'ten cagrilir).
+pub fn set_log_path(path: &str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = LOG_PATH.lock() {
+        *guard = PathBuf::from(trimmed);
+    }
+}
+
+fn log_path() -> PathBuf {
+    LOG_PATH.lock().map(|g| g.clone()).unwrap_or_else(|_| PathBuf::from(DEFAULT_LOG_PATH))
+}
 
 fn should_rotate(size: u64, max: u64) -> bool {
     size >= max
@@ -13,7 +32,7 @@ fn should_rotate(size: u64, max: u64) -> bool {
 
 /// Log dosyasi ust boyutu asarsa zaman damgali yeni ada tasi.
 /// Silme yapilmaz; eski `ids.log.<zaman>` dosyalari elle temizlenebilir.
-fn rotate_if_needed(path: &str) {
+fn rotate_if_needed(path: &Path) {
     let Ok(meta) = fs::metadata(path) else {
         return;
     };
@@ -21,17 +40,21 @@ fn rotate_if_needed(path: &str) {
         return;
     }
 
+    let Some(name) = path.file_name() else {
+        return;
+    };
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let rotated = format!("{}.{}", path, stamp);
+    let rotated = path.with_file_name(format!("{}.{}", name.to_string_lossy(), stamp));
     let _ = fs::rename(path, rotated);
 }
 
 fn append_to_log(level: &str, timestamp: &str, message: &str) {
-    rotate_if_needed(LOG_PATH);
+    let path = log_path();
+    rotate_if_needed(&path);
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(LOG_PATH)
+        .open(&path)
     {
         let _ = writeln!(file, "[{}] [{}] {}", timestamp, level, message);
     }

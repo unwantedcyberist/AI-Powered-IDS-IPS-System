@@ -152,6 +152,7 @@ fn main() {
             };
 
             let cfg = config::IdsConfig::load_or_default(&cfg_path);
+            logs::set_log_path(&cfg.log_path);
             let mut engine = rules::RuleEngine::from_config(&cfg);
             let mut firewall = build_firewall(&cfg, opts.enforce);
 
@@ -277,6 +278,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_type: None,
         icmp_code: None,
         arp: None,
+        nd: None,
         payload_len: 128,
     };
     check_and_log(&mut engine, &normal);
@@ -293,6 +295,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_type: None,
         icmp_code: None,
         arp: None,
+        nd: None,
         payload_len: 64,
     };
     check_and_log(&mut engine, &evil);
@@ -326,6 +329,7 @@ fn run_tests(cfg_path: &std::path::Path) {
             icmp_type: None,
             icmp_code: None,
             arp: None,
+            nd: None,
             payload_len: 0,
         };
         if check_and_log(&mut engine, &scan_pkt) {
@@ -354,6 +358,7 @@ fn run_tests(cfg_path: &std::path::Path) {
             icmp_code: Some(0),
             payload_len: 64,
             arp: None,
+            nd: None,
         };
         if check_and_log(&mut engine, &icmp_pkt) {
             flood_alarm_triggered = true;
@@ -384,6 +389,7 @@ fn run_tests(cfg_path: &std::path::Path) {
             icmp_type: None,
             icmp_code: None,
             arp: None,
+            nd: None,
             payload_len: 0,
         };
         if check_and_log(&mut syn_engine, &syn_pkt) {
@@ -409,6 +415,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_type: None,
         icmp_code: None,
         arp: None,
+        nd: None,
         payload_len: 0,
     };
     let custom_ip = ip4(192, 168, 1, 222);
@@ -423,6 +430,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_type: None,
         icmp_code: None,
         arp: None,
+        nd: None,
         payload_len: 0,
     };
     let dns_alarm = check_and_log(&mut wl_engine, &dns_pkt);
@@ -447,6 +455,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_type: None,
         icmp_code: None,
         arp: None,
+        nd: None,
         payload_len: 0,
     };
     if check_and_log(&mut cfg_engine, &cfg_test_pkt) {
@@ -474,6 +483,7 @@ fn run_tests(cfg_path: &std::path::Path) {
             icmp_type: None,
             icmp_code: None,
             arp: None,
+            nd: None,
             payload_len: 0,
         };
 
@@ -573,6 +583,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_type: None,
         icmp_code: None,
         arp: None,
+        nd: None,
         payload_len: 0,
     };
     let outside_pkt = parser::Packet {
@@ -608,6 +619,7 @@ fn run_tests(cfg_path: &std::path::Path) {
             icmp_type: None,
             icmp_code: None,
             arp: None,
+            nd: None,
             payload_len: 0,
         };
         match sev_engine.evaluate(&sev_pkt) {

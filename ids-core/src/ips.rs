@@ -250,6 +250,7 @@ mod tests {
             icmp_code: None,
             payload_len: 0,
             arp: None,
+            nd: None,
         }
     }
 

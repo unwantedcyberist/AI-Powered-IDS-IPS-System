@@ -61,6 +61,21 @@ pub struct ArpInfo {
     pub operation: u16,
 }
 
+// ───────── IPv6 Neighbor Discovery Bilgisi ─────────
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NdInfo {
+    /// ICMPv6 tipi (133=RS, 134=RA, 135=NS, 136=NA, 137=Redirect)
+    pub icmp_type: u8,
+    /// Hedef IPv6 adresi (NS/NA/Redirect icin)
+    pub target_ip: Option<Ipv6Addr>,
+    /// Kaynak MAC adresi (link-layer address option'dan)
+    pub sender_mac: Option<MacAddr>,
+    /// Hedef MAC adresi (target link-layer address option'dan)
+    pub target_mac: Option<MacAddr>,
+    /// Bayraklar (NA icin: R=0x80, S=0x40, O=0x20)
+    pub flags: u8,
+}
+
 // ───────── Paket Struct ─────────
 #[derive(Debug, Clone)]
 pub struct Packet {
@@ -75,6 +90,8 @@ pub struct Packet {
     pub payload_len: usize,
     /// Yalnizca `Protocol::ARP` icin dolu.
     pub arp: Option<ArpInfo>,
+    /// Yalnizca `Protocol::ICMPv6` ve ND tipleri icin dolu.
+    pub nd: Option<NdInfo>,
 }
 
 impl fmt::Display for Packet {
@@ -253,6 +270,7 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
                 icmp_code: None,
                 payload_len: data[ihl..ip_end].len(),
                 arp: None,
+                nd: None,
             });
         }
 
@@ -375,6 +393,7 @@ fn parse_ipv6(data: &[u8]) -> Result<Packet, ParseError> {
             icmp_code: None,
             payload_len: transport_data.len(),
             arp: None,
+            nd: None,
         });
     }
 
@@ -408,6 +427,15 @@ fn build_transport_packet(
         _ => (None, None),
     };
 
+    // ND (Neighbor Discovery) mesajlarini ozel olarak isle
+    let nd = if protocol == Protocol::ICMPv6
+        && matches!(icmp_type, Some(133 | 134 | 135 | 136 | 137))
+    {
+        parse_nd(transport_data, icmp_type.unwrap())
+    } else {
+        None
+    };
+
     let payload_len = match protocol {
         Protocol::TCP => {
             if transport_data.len() >= 13 {
@@ -417,9 +445,7 @@ fn build_transport_packet(
                 transport_data.len().saturating_sub(4)
             }
         }
-        Protocol::UDP | Protocol::ICMP | Protocol::ICMPv6 => {
-            transport_data.len().saturating_sub(8)
-        }
+        Protocol::UDP | Protocol::ICMP | Protocol::ICMPv6 => transport_data.len().saturating_sub(8),
         Protocol::ARP => 0,
         Protocol::Other(_) => transport_data.len(),
     };
@@ -435,6 +461,7 @@ fn build_transport_packet(
         icmp_code,
         payload_len,
         arp: None,
+        nd,
     }
 }
 
@@ -484,6 +511,79 @@ fn parse_arp(data: &[u8]) -> Result<Packet, ParseError> {
             target_mac: MacAddr(tha),
             operation,
         }),
+        nd: None,
+    })
+}
+
+// ───────── IPv6 Neighbor Discovery (ND) Çözümleme ─────────
+// RFC 4861 ICMPv6 ND tipleri ve sabit govde uzunluklari:
+//   133=RS (8), 134=RA (16), 135=NS (24), 136=NA (24), 137=Redirect (40)
+// Opsiyonlar: Type (1) + Length (1, 8 bayt birimli) + Data
+fn parse_nd(transport_data: &[u8], icmp_type: u8) -> Option<NdInfo> {
+    let mut offset = match icmp_type {
+        133 => 8,
+        134 => 16,
+        135 | 136 => 24,
+        137 => 40,
+        _ => return None,
+    };
+
+    if transport_data.len() < offset {
+        return None;
+    }
+
+    let target_ip = if matches!(icmp_type, 135 | 136 | 137) {
+        let mut addr = [0u8; 16];
+        addr.copy_from_slice(&transport_data[8..24]);
+        Some(Ipv6Addr::from(addr))
+    } else {
+        None
+    };
+
+    let flags = if icmp_type == 136 {
+        // NA bayraklari: R (0x80), S (0x40), O (0x20) 4. baytta yer alir
+        transport_data[4]
+    } else {
+        0
+    };
+
+    let mut sender_mac = None;
+    let mut target_mac = None;
+
+    // Opsiyonlari tara (source/target link-layer address)
+    while offset + 2 <= transport_data.len() {
+        let opt_type = transport_data[offset];
+        let opt_len = transport_data[offset + 1] as usize * 8;
+
+        if opt_len < 8 || offset + opt_len > transport_data.len() {
+            break;
+        }
+
+        match opt_type {
+            1 => {
+                // Source Link-Layer Address (MAC)
+                let mut mac = [0u8; 6];
+                mac.copy_from_slice(&transport_data[offset + 2..offset + 8]);
+                sender_mac = Some(MacAddr(mac));
+            }
+            2 => {
+                // Target Link-Layer Address (MAC)
+                let mut mac = [0u8; 6];
+                mac.copy_from_slice(&transport_data[offset + 2..offset + 8]);
+                target_mac = Some(MacAddr(mac));
+            }
+            _ => {}
+        }
+
+        offset += opt_len;
+    }
+
+    Some(NdInfo {
+        icmp_type,
+        target_ip,
+        sender_mac,
+        target_mac,
+        flags,
     })
 }
 
@@ -671,6 +771,7 @@ mod tests {
             icmp_code: None,
             payload_len: 32,
             arp: None,
+            nd: None,
         };
         let display = format!("{}", pkt);
         assert!(display.contains("192.168.1.1"));
@@ -925,5 +1026,49 @@ mod tests {
         let raw = build_tcp_frame(&[], 44, &[0xDE, 0xAD, 0xBE, 0xEF], 10);
         let pkt = parse_packet(&raw).expect("Padding parse basarisiz");
         assert_eq!(pkt.payload_len, 4);
+    }
+
+    #[test]
+    fn test_parse_nd_neighbor_advertisement() {
+        // ICMPv6 NA (tip 136): 24 bayt sabit + 8 bayt Target Link-Layer Address opsiyonu (type=2, len=1)
+        let mut na = vec![0u8; 32];
+        na[0] = 136; // Type: Neighbor Advertisement
+        na[1] = 0;   // Code
+        na[4] = 0x60; // Flags: Solicited (0x40) | Override (0x20)
+        // Target Address: fe80::1
+        na[8] = 0xfe;
+        na[9] = 0x80;
+        na[23] = 0x01;
+        // Option 2: Target Link-Layer Address
+        na[24] = 2;
+        na[25] = 1; // 1 * 8 = 8 bayt
+        na[26..32].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+
+        let nd = parse_nd(&na, 136).expect("NA parse edilemedi");
+        assert_eq!(nd.icmp_type, 136);
+        assert_eq!(nd.flags, 0x60);
+        assert_eq!(nd.target_ip, Some(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)));
+        assert_eq!(nd.target_mac, Some(MacAddr([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])));
+        assert_eq!(nd.sender_mac, None);
+    }
+
+    #[test]
+    fn test_parse_nd_neighbor_solicitation() {
+        // ICMPv6 NS (tip 135): 24 bayt sabit + 8 bayt Source Link-Layer Address opsiyonu (type=1, len=1)
+        let mut ns = vec![0u8; 32];
+        ns[0] = 135;
+        ns[8] = 0xfe;
+        ns[9] = 0x80;
+        ns[23] = 0x02;
+        ns[24] = 1; // Option 1: Source Link-Layer Address
+        ns[25] = 1;
+        ns[26..32].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+
+        let nd = parse_nd(&ns, 135).expect("NS parse edilemedi");
+        assert_eq!(nd.icmp_type, 135);
+        assert_eq!(nd.flags, 0);
+        assert_eq!(nd.target_ip, Some(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)));
+        assert_eq!(nd.sender_mac, Some(MacAddr([0x11, 0x22, 0x33, 0x44, 0x55, 0x66])));
+        assert_eq!(nd.target_mac, None);
     }
 }
