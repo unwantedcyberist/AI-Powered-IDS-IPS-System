@@ -4,9 +4,10 @@
 cooldown_secs = 30
 
 # Guvenilir IP adresleri (bu adreslerden gelen trafik alarm uretmez)
-# Tek IP veya CIDR bloklari yazilabilir: "192.168.1.0/24"
+# Tek IP veya CIDR bloklari yazilabilir: "192.168.1.0/24", "2001:db8::/32"
 whitelist = [
     "127.0.0.1",
+    "::1",
     "8.8.8.8",
     "8.8.4.4",
     "1.1.1.1",

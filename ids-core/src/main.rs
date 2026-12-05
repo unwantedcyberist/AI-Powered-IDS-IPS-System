@@ -10,6 +10,11 @@ mod sniffer;
 use std::env;
 use std::process;
 
+/// IPv4 adresini `IpAddr` olarak kisa yoldan yaz (test paketleri icin).
+fn ip4(a: u8, b: u8, c: u8, d: u8) -> std::net::IpAddr {
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+}
+
 struct CliOptions {
     mode: CliMode,
     config_path: Option<String>,
@@ -255,21 +260,23 @@ fn check_config(path: &std::path::Path) -> bool {
     }
 }
 
-fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor...");
+fn run_tests(cfg_path: &std::path::Path) {
+    logs::info("Test modu baslatiliyor...");
 
     let mut engine = rules::RuleEngine::new();
 
     // Test 1: Normal trafik
     logs::info("--- Test 1: Normal HTTP trafigi ---");
     let normal = parser::Packet {
-        src_ip: std::net::Ipv4Addr::new(192, 168, 1, 10),
-        dst_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+        src_ip: ip4(192, 168, 1, 10),
+        dst_ip: ip4(93, 184, 216, 34),
         protocol: parser::Protocol::TCP,
         src_port: Some(54321),
         dst_port: Some(80),
         tcp_flags: None,
         icmp_type: None,
         icmp_code: None,
+        arp: None,
         payload_len: 128,
     };
     check_and_log(&mut engine, &normal);
@@ -277,14 +284,15 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
     // Test 2: Zararlı port
     logs::info("--- Test 2: Zararli port (4444) ---");
     let evil = parser::Packet {
-        src_ip: std::net::Ipv4Addr::new(10, 0, 0, 55),
-        dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+        src_ip: ip4(10, 0, 0, 55),
+        dst_ip: ip4(192, 168, 1, 1),
         protocol: parser::Protocol::TCP,
         src_port: Some(12345),
         dst_port: Some(4444),
         tcp_flags: None,
         icmp_type: None,
         icmp_code: None,
+        arp: None,
         payload_len: 64,
     };
     check_and_log(&mut engine, &evil);
@@ -302,12 +310,12 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
 
     // Test 4: Port Tarama (11 farklı porta TCP paketi)
     logs::info("--- Test 4: Sahte Port Tarama (11 farkli port) ---");
-    let scan_ip = std::net::Ipv4Addr::new(192, 168, 1, 150);
+    let scan_ip = ip4(192, 168, 1, 150);
     let mut scan_alarm_triggered = false;
     for port in 10001..=10011 {
         let scan_pkt = parser::Packet {
             src_ip: scan_ip,
-            dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+            dst_ip: ip4(192, 168, 1, 1),
             protocol: parser::Protocol::TCP,
             src_port: Some(45000),
             dst_port: Some(port),
@@ -317,6 +325,7 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
             }),
             icmp_type: None,
             icmp_code: None,
+            arp: None,
             payload_len: 0,
         };
         if check_and_log(&mut engine, &scan_pkt) {
@@ -331,12 +340,12 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
 
     // Test 5: ICMP Flood (60 adet ping paketi)
     logs::info("--- Test 5: Sahte ICMP Flood (60 adet paket) ---");
-    let flood_ip = std::net::Ipv4Addr::new(192, 168, 1, 200);
+    let flood_ip = ip4(192, 168, 1, 200);
     let mut flood_alarm_triggered = false;
     for _ in 0..60 {
         let icmp_pkt = parser::Packet {
             src_ip: flood_ip,
-            dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+            dst_ip: ip4(192, 168, 1, 1),
             protocol: parser::Protocol::ICMP,
             src_port: None,
             dst_port: None,
@@ -344,6 +353,7 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
             icmp_type: Some(8),  // Echo Request
             icmp_code: Some(0),
             payload_len: 64,
+            arp: None,
         };
         if check_and_log(&mut engine, &icmp_pkt) {
             flood_alarm_triggered = true;
@@ -358,12 +368,12 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
     // Test 6: SYN Flood (sadece SYN bayraklı yoğun trafik)
     logs::info("--- Test 6: Sahte SYN Flood (15 adet SYN paketi, esik=10) ---");
     let mut syn_engine = rules::RuleEngine::with_thresholds(50, 10, 10, 10, 10, 10);
-    let syn_ip = std::net::Ipv4Addr::new(192, 168, 1, 250);
+    let syn_ip = ip4(192, 168, 1, 250);
     let mut syn_alarm_triggered = false;
     for _ in 0..15 {
         let syn_pkt = parser::Packet {
             src_ip: syn_ip,
-            dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+            dst_ip: ip4(192, 168, 1, 1),
             protocol: parser::Protocol::TCP,
             src_port: Some(50000),
             dst_port: Some(80),
@@ -373,6 +383,7 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
             }),
             icmp_type: None,
             icmp_code: None,
+            arp: None,
             payload_len: 0,
         };
         if check_and_log(&mut syn_engine, &syn_pkt) {
@@ -389,27 +400,29 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
     logs::info("--- Test 7: IP Beyaz Liste (Whitelist) ---");
     let mut wl_engine = rules::RuleEngine::new();
     let dns_pkt = parser::Packet {
-        src_ip: std::net::Ipv4Addr::new(8, 8, 8, 8),
-        dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 10),
+        src_ip: ip4(8, 8, 8, 8),
+        dst_ip: ip4(192, 168, 1, 10),
         protocol: parser::Protocol::TCP,
         src_port: Some(53),
         dst_port: Some(4444),
         tcp_flags: None,
         icmp_type: None,
         icmp_code: None,
+        arp: None,
         payload_len: 0,
     };
-    let custom_ip = std::net::Ipv4Addr::new(192, 168, 1, 222);
+    let custom_ip = ip4(192, 168, 1, 222);
     wl_engine.add_whitelist(custom_ip);
     let custom_pkt = parser::Packet {
         src_ip: custom_ip,
-        dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+        dst_ip: ip4(192, 168, 1, 1),
         protocol: parser::Protocol::TCP,
         src_port: Some(40000),
         dst_port: Some(4444),
         tcp_flags: None,
         icmp_type: None,
         icmp_code: None,
+        arp: None,
         payload_len: 0,
     };
     let dns_alarm = check_and_log(&mut wl_engine, &dns_pkt);
@@ -425,14 +438,15 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
     let cfg = config::IdsConfig::load_or_default(cfg_path);
     let mut cfg_engine = rules::RuleEngine::from_config(&cfg);
     let cfg_test_pkt = parser::Packet {
-        src_ip: std::net::Ipv4Addr::new(10, 0, 0, 99),
-        dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+        src_ip: ip4(10, 0, 0, 99),
+        dst_ip: ip4(192, 168, 1, 1),
         protocol: parser::Protocol::TCP,
         src_port: Some(41234),
         dst_port: Some(31337),
         tcp_flags: None,
         icmp_type: None,
         icmp_code: None,
+        arp: None,
         payload_len: 0,
     };
     if check_and_log(&mut cfg_engine, &cfg_test_pkt) {
@@ -449,16 +463,17 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
     } else if !ips_engine.dry_run() {
         logs::warn(">> Test 9 Sonucu: dry_run kapali! Bu test yalnizca dry-run icin.");
     } else {
-        let attacker_ip = std::net::Ipv4Addr::new(203, 0, 113, 77);
+        let attacker_ip = ip4(203, 0, 113, 77);
         let ips_pkt = parser::Packet {
             src_ip: attacker_ip,
-            dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+            dst_ip: ip4(192, 168, 1, 1),
             protocol: parser::Protocol::TCP,
             src_port: Some(40000),
             dst_port: Some(4444),
             tcp_flags: None,
             icmp_type: None,
             icmp_code: None,
+            arp: None,
             payload_len: 0,
         };
 
@@ -470,7 +485,7 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
             };
 
         // 2) WARN alarm varsayilan esikte (alert) engellenmemeli
-        let warn_ip = std::net::Ipv4Addr::new(203, 0, 113, 78);
+        let warn_ip = ip4(203, 0, 113, 78);
         let warn_pkt = parser::Packet {
             src_ip: warn_ip,
             ..ips_pkt.clone()
@@ -482,7 +497,7 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
 
         // 3) Korumali IP (loopback) engellenmemeli
         let protected_pkt = parser::Packet {
-            src_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            src_ip: ip4(127, 0, 0, 1),
             ..ips_pkt.clone()
         };
         let protected_ok = ips_engine
@@ -549,18 +564,19 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
     }
     let mut cidr_engine = rules::RuleEngine::from_config(&cidr_cfg);
     let inside_pkt = parser::Packet {
-        src_ip: std::net::Ipv4Addr::new(203, 0, 113, 55),
-        dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+        src_ip: ip4(203, 0, 113, 55),
+        dst_ip: ip4(192, 168, 1, 1),
         protocol: parser::Protocol::TCP,
         src_port: Some(41000),
         dst_port: Some(4444),
         tcp_flags: None,
         icmp_type: None,
         icmp_code: None,
+        arp: None,
         payload_len: 0,
     };
     let outside_pkt = parser::Packet {
-        src_ip: std::net::Ipv4Addr::new(203, 0, 114, 55),
+        src_ip: ip4(203, 0, 114, 55),
         ..inside_pkt.clone()
     };
     let inside_clean = matches!(
@@ -583,14 +599,15 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
     let mut sev_ok = true;
     for port in [5555u16, 8443u16] {
         let sev_pkt = parser::Packet {
-            src_ip: std::net::Ipv4Addr::new(198, 51, 100, 10),
-            dst_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
+            src_ip: ip4(198, 51, 100, 10),
+            dst_ip: ip4(192, 168, 1, 1),
             protocol: parser::Protocol::TCP,
             src_port: Some(42000),
             dst_port: Some(port),
             tcp_flags: None,
             icmp_type: None,
             icmp_code: None,
+            arp: None,
             payload_len: 0,
         };
         match sev_engine.evaluate(&sev_pkt) {
@@ -606,8 +623,9 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
 
     // Test 13: Firewall kural adi ve --enforce kapisi
     logs::info("--- Test 13: Firewall kural oneki ve --enforce kapisi ---");
-    let test_ip = std::net::Ipv4Addr::new(203, 0, 113, 50);
+    let test_ip = ip4(203, 0, 113, 50);
     let add_args = firewall::NetshFirewall::add_args(test_ip);
+    let add_args_out = firewall::NetshFirewall::add_args_out(test_ip);
     let prefix_ok = add_args
         .iter()
         .filter(|a| a.starts_with("name="))
@@ -618,6 +636,12 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
     let remoteip_ok = add_args
         .iter()
         .any(|a| a == "remoteip=203.0.113.50");
+    // Cift yonlu engelleme: in + out kurallari ve IPv6 destegi
+    let bidir_ok = add_args.contains(&"dir=in".to_string())
+        && add_args_out.contains(&"dir=out".to_string())
+        && add_args_out.contains(&"name=IDS_BLOCK_203.0.113.50_out".to_string())
+        && firewall::NetshFirewall::add_args("2001:db8::5".parse().unwrap())
+            .contains(&"remoteip=2001:db8::5".to_string());
 
     // --enforce yoksa veya dry_run=true ise asla gercek firewall
     let mut gate_cfg = cfg.clone();
@@ -629,14 +653,63 @@ fn run_tests(cfg_path: &std::path::Path) {    logs::info("Test modu baslatiliyor
     real_cfg.ips.dry_run = false;
     let real_ok = build_firewall(&real_cfg, true).is_real();
 
-    if prefix_ok && remoteip_ok && gate_ok && real_ok {
+    if prefix_ok && remoteip_ok && bidir_ok && gate_ok && real_ok {
         logs::alert(
-            ">> Test 13 Sonucu: Kural adlari IDS_BLOCK_ onekli; --enforce olmadan gercek engel yok.",
+            ">> Test 13 Sonucu: Kural adlari IDS_BLOCK_ onekli, in+out ve IPv6; --enforce olmadan gercek engel yok.",
         );
     } else {
         logs::warn(&format!(
-            ">> Test 13 Sonucu: Firewall testi basarisiz (onek={}, remoteip={}, kapi={}, gercek={})",
-            prefix_ok, remoteip_ok, gate_ok, real_ok
+            ">> Test 13 Sonucu: Firewall testi basarisiz (onek={}, remoteip={}, cift_yon={}, kapi={}, gercek={})",
+            prefix_ok, remoteip_ok, bidir_ok, gate_ok, real_ok
+        ));
+    }
+
+    // Test 14: IPv6 / ICMPv6 ve ARP sahteleme entegrasyonu
+    logs::info("--- Test 14: IPv6 ICMPv6 flood ve ARP sahteleme ---");
+    let mut v6_engine = rules::RuleEngine::new();
+    let mut v6_parse_ok = false;
+    let mut v6_flood_ok = false;
+
+    match parser::parse_packet(&build_test_ipv6_icmpv6()) {
+        Ok(pkt) => {
+            v6_parse_ok =
+                pkt.protocol == parser::Protocol::ICMPv6 && pkt.icmp_type == Some(128);
+            for _ in 0..60 {
+                if v6_engine.evaluate(&pkt).is_alarm() {
+                    v6_flood_ok = true;
+                }
+            }
+        }
+        Err(e) => logs::warn(&format!("IPv6/ICMPv6 parse hatasi: {}", e)),
+    }
+
+    let mut arp_engine = rules::RuleEngine::new();
+    let mut arp_ok = false;
+    match (
+        parser::parse_packet(&build_test_arp([0xAA; 6])),
+        parser::parse_packet(&build_test_arp([0xBB; 6])),
+    ) {
+        (Ok(first), Ok(second)) => {
+            let clean = arp_engine.evaluate(&first) == rules::EvaluationResult::Clean;
+            let spoof = match arp_engine.evaluate(&second) {
+                rules::EvaluationResult::Alarm(m) => {
+                    m.severity == rules::Severity::Warn && m.rule_name.contains("ARP_SPOOF")
+                }
+                _ => false,
+            };
+            arp_ok = clean && spoof;
+        }
+        _ => logs::warn("ARP test paketleri cozulemedi."),
+    }
+
+    if v6_parse_ok && v6_flood_ok && arp_ok {
+        logs::alert(
+            ">> Test 14 Sonucu: IPv6/ICMPv6 flood ve ARP sahteleme (ayni IP, farkli MAC) tespit edildi.",
+        );
+    } else {
+        logs::warn(&format!(
+            ">> Test 14 Sonucu: IPv6/ARP testi basarisiz (parse={}, flood={}, arp={})",
+            v6_parse_ok, v6_flood_ok, arp_ok
         ));
     }
 
@@ -680,5 +753,45 @@ fn build_test_packet() -> Vec<u8> {
     pkt.extend_from_slice(&[0x1F, 0x90]);
     pkt.extend_from_slice(&[0x00, 0x50]);
     pkt.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    pkt
+}
+
+/// Ethernet + IPv6 + ICMPv6 Echo Request (tip 128) test cercevesi.
+fn build_test_ipv6_icmpv6() -> Vec<u8> {
+    let icmp = [128u8, 0, 0, 0, 0, 1, 0, 1];
+
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&[0xAA; 6]);
+    pkt.extend_from_slice(&[0xBB; 6]);
+    pkt.extend_from_slice(&[0x86, 0xDD]); // IPv6
+    pkt.push(0x60); // Version = 6
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // Traffic class + flow label
+    pkt.extend_from_slice(&(icmp.len() as u16).to_be_bytes());
+    pkt.push(58); // Next Header = ICMPv6
+    pkt.push(64); // Hop limit
+    pkt.extend_from_slice(&"2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    pkt.extend_from_slice(&"2001:db8::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    pkt.extend_from_slice(&icmp);
+    pkt
+}
+
+/// Ayni kaynak IP'yi farkli MAC ile duyuran ARP yaniti test cercevesi.
+fn build_test_arp(sender_mac: [u8; 6]) -> Vec<u8> {
+    let sender_ip = [192, 168, 1, 50];
+    let target_ip = [192, 168, 1, 1];
+
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&[0xFF; 6]); // Broadcast hedef MAC
+    pkt.extend_from_slice(&sender_mac);
+    pkt.extend_from_slice(&[0x08, 0x06]); // ARP
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // htype = Ethernet
+    pkt.extend_from_slice(&0x0800u16.to_be_bytes()); // ptype = IPv4
+    pkt.push(6); // hlen
+    pkt.push(4); // plen
+    pkt.extend_from_slice(&2u16.to_be_bytes()); // operation = reply
+    pkt.extend_from_slice(&sender_mac);
+    pkt.extend_from_slice(&sender_ip);
+    pkt.extend_from_slice(&[0x00; 6]); // Hedef MAC
+    pkt.extend_from_slice(&target_ip);
     pkt
 }

@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 // ───────── Protokol Enum ─────────
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -8,6 +8,8 @@ pub enum Protocol {
     TCP,
     UDP,
     ICMP,
+    ICMPv6,
+    ARP,
     Other(u8),
 }
 
@@ -17,6 +19,8 @@ impl fmt::Display for Protocol {
             Protocol::TCP => write!(f, "TCP"),
             Protocol::UDP => write!(f, "UDP"),
             Protocol::ICMP => write!(f, "ICMP"),
+            Protocol::ICMPv6 => write!(f, "ICMPv6"),
+            Protocol::ARP => write!(f, "ARP"),
             Protocol::Other(n) => write!(f, "Other({})", n),
         }
     }
@@ -33,11 +37,35 @@ pub struct TcpFlags {
     pub urg: bool,
 }
 
+// ───────── MAC Adresi ─────────
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MacAddr(pub [u8; 6]);
+
+impl fmt::Display for MacAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let b = &self.0;
+        write!(
+            f,
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            b[0], b[1], b[2], b[3], b[4], b[5]
+        )
+    }
+}
+
+// ───────── ARP Bilgisi ─────────
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArpInfo {
+    pub sender_mac: MacAddr,
+    pub target_mac: MacAddr,
+    /// 1 = istek, 2 = yanit.
+    pub operation: u16,
+}
+
 // ───────── Paket Struct ─────────
 #[derive(Debug, Clone)]
 pub struct Packet {
-    pub src_ip: Ipv4Addr,
-    pub dst_ip: Ipv4Addr,
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
     pub protocol: Protocol,
     pub src_port: Option<u16>,
     pub dst_port: Option<u16>,
@@ -45,6 +73,8 @@ pub struct Packet {
     pub icmp_type: Option<u8>,
     pub icmp_code: Option<u8>,
     pub payload_len: usize,
+    /// Yalnizca `Protocol::ARP` icin dolu.
+    pub arp: Option<ArpInfo>,
 }
 
 impl fmt::Display for Packet {
@@ -65,14 +95,20 @@ pub enum ParseError {
     TooShort(&'static str),
     UnsupportedEtherType(u16),
     InvalidIpVersion(u8),
+    UnsupportedArp,
 }
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ParseError::TooShort(ctx) => write!(f, "Paket cok kisa: {}", ctx),
-            ParseError::UnsupportedEtherType(t) => write!(f, "Desteklenmeyen EtherType: 0x{:04X}", t),
+            ParseError::UnsupportedEtherType(t) => {
+                write!(f, "Desteklenmeyen EtherType: 0x{:04X}", t)
+            }
             ParseError::InvalidIpVersion(v) => write!(f, "Gecersiz IP versiyonu: {}", v),
+            ParseError::UnsupportedArp => {
+                write!(f, "Desteklenmeyen ARP bicimi (Ethernet/IPv4 bekleniyor)")
+            }
         }
     }
 }
@@ -83,12 +119,12 @@ pub fn parse_packet(raw: &[u8]) -> Result<Packet, ParseError> {
         return Err(ParseError::TooShort("Paket cok kisa (min 4 bayt)"));
     }
 
-    // 1. Ethernet Çerçevesi mi? (min 14 bayt, EtherType 0x0800 = IPv4)
+    // 1. Ethernet Çerçevesi mi? (min 14 bayt)
     if raw.len() >= 14 {
         let outer_type = u16::from_be_bytes([raw[12], raw[13]]);
 
-        if outer_type == 0x0800 {
-            return parse_ipv4(&raw[14..]);
+        if outer_type == 0x0800 || outer_type == 0x86DD || outer_type == 0x0806 {
+            return parse_l3(outer_type, &raw[14..]);
         }
 
         // 802.1Q (0x8100) veya QinQ (0x88A8) etiketlerini atla (en fazla 2 etiket).
@@ -109,26 +145,35 @@ pub fn parse_packet(raw: &[u8]) -> Result<Packet, ParseError> {
                 tags += 1;
             }
 
-            if ether_type == 0x0800 {
-                return parse_ipv4(&raw[offset..]);
-            }
-            return Err(ParseError::UnsupportedEtherType(ether_type));
+            return parse_l3(ether_type, &raw[offset..]);
         }
     }
 
-    // 2. Loopback Paketi mi? (Npcap DLT_NULL: ilk 4 bayt AF_INET = 2)
+    // 2. Loopback Paketi mi? (Npcap DLT_NULL: ilk 4 bayt adres ailesi)
     let family_le = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     let family_be = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    if (family_le == 2 || family_be == 2) && raw.len() >= 24 {
+
+    let is_inet4 = family_le == 2 || family_be == 2;
+    // AF_INET6: Windows 23; BSD/macOS 24, 28, 30.
+    let is_inet6 = [23, 24, 28, 30].contains(&family_le)
+        || [23, 24, 28, 30].contains(&family_be);
+
+    if (is_inet4 || is_inet6) && raw.len() >= 24 {
         let ip_version = raw[4] >> 4;
         if ip_version == 4 {
             return parse_ipv4(&raw[4..]);
         }
+        if ip_version == 6 {
+            return parse_ipv6(&raw[4..]);
+        }
     }
 
-    // 3. Doğrudan Ham IPv4 paketi mi? (İlk yarım bayt = 4)
+    // 3. Doğrudan Ham IPv4/IPv6 paketi mi?
     if (raw[0] >> 4) == 4 && raw.len() >= 20 {
         return parse_ipv4(raw);
+    }
+    if (raw[0] >> 4) == 6 && raw.len() >= 40 {
+        return parse_ipv6(raw);
     }
 
     // Desteklenmeyen başlık tipi
@@ -137,6 +182,16 @@ pub fn parse_packet(raw: &[u8]) -> Result<Packet, ParseError> {
         Err(ParseError::UnsupportedEtherType(ether_type))
     } else {
         Err(ParseError::InvalidIpVersion(raw[0] >> 4))
+    }
+}
+
+/// EtherType'a gore L3 protokolunu coz.
+fn parse_l3(ether_type: u16, payload: &[u8]) -> Result<Packet, ParseError> {
+    match ether_type {
+        0x0800 => parse_ipv4(payload),
+        0x86DD => parse_ipv6(payload),
+        0x0806 => parse_arp(payload),
+        other => Err(ParseError::UnsupportedEtherType(other)),
     }
 }
 
@@ -188,8 +243,8 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
         let fragment_offset = u16::from_be_bytes([data[6], data[7]]) & 0x1FFF;
         if fragment_offset != 0 {
             return Ok(Packet {
-                src_ip,
-                dst_ip,
+                src_ip: src_ip.into(),
+                dst_ip: dst_ip.into(),
                 protocol,
                 src_port: None,
                 dst_port: None,
@@ -197,6 +252,7 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
                 icmp_type: None,
                 icmp_code: None,
                 payload_len: data[ihl..ip_end].len(),
+                arp: None,
             });
         }
 
@@ -204,6 +260,139 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
         &data[ihl..ip_end]
     };
 
+    Ok(build_transport_packet(
+        src_ip.into(),
+        dst_ip.into(),
+        protocol,
+        transport_data,
+    ))
+}
+
+// ───────── IPv6 Başlığını Çöz ─────────
+// IPv6 basligi: 40 bayt + uzanti basliklari
+fn parse_ipv6(data: &[u8]) -> Result<Packet, ParseError> {
+    if data.len() < 40 {
+        return Err(ParseError::TooShort("IPv6 basligi (min 40 bayt)"));
+    }
+
+    let version = data[0] >> 4;
+    if version != 6 {
+        return Err(ParseError::InvalidIpVersion(version));
+    }
+
+    let payload_len = u16::from_be_bytes([data[4], data[5]]) as usize;
+    let mut next_header = data[6];
+
+    let mut src_bytes = [0u8; 16];
+    src_bytes.copy_from_slice(&data[8..24]);
+    let src_ip = Ipv6Addr::from(src_bytes);
+
+    let mut dst_bytes = [0u8; 16];
+    dst_bytes.copy_from_slice(&data[24..40]);
+    let dst_ip = Ipv6Addr::from(dst_bytes);
+
+    // Payload length 0 ise (jumbogram) yakalanan uzunlugu kullan.
+    let ip_end = if payload_len == 0 {
+        data.len()
+    } else {
+        (40 + payload_len).min(data.len())
+    };
+
+    let mut offset = 40usize;
+    let mut non_first_fragment = false;
+    let mut hops = 0;
+
+    // Uzanti basliklarini sirayla atla.
+    loop {
+        match next_header {
+            // Hop-by-hop (0), Routing (43), Destination Options (60)
+            0 | 43 | 60 => {
+                if data.len() < offset + 2 {
+                    break;
+                }
+                let hdr_len = (data[offset + 1] as usize + 1) * 8;
+                if data.len() < offset + hdr_len {
+                    break;
+                }
+                next_header = data[offset];
+                offset += hdr_len;
+            }
+            // Fragment (44): 8 bayt sabit
+            44 => {
+                if data.len() < offset + 8 {
+                    break;
+                }
+                let frag_field = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
+                if (frag_field >> 3) != 0 {
+                    non_first_fragment = true;
+                }
+                next_header = data[offset];
+                offset += 8;
+            }
+            // Authentication Header (51): uzunluk 4 baytlik birimde
+            51 => {
+                if data.len() < offset + 2 {
+                    break;
+                }
+                let hdr_len = (data[offset + 1] as usize + 2) * 4;
+                if data.len() < offset + hdr_len {
+                    break;
+                }
+                next_header = data[offset];
+                offset += hdr_len;
+            }
+            _ => break,
+        }
+
+        hops += 1;
+        if hops > 8 {
+            break;
+        }
+    }
+
+    let protocol = match next_header {
+        6 => Protocol::TCP,
+        17 => Protocol::UDP,
+        58 => Protocol::ICMPv6,
+        other => Protocol::Other(other),
+    };
+
+    let transport_data: &[u8] = if offset <= ip_end {
+        &data[offset..ip_end]
+    } else {
+        &[]
+    };
+
+    if non_first_fragment {
+        return Ok(Packet {
+            src_ip: src_ip.into(),
+            dst_ip: dst_ip.into(),
+            protocol,
+            src_port: None,
+            dst_port: None,
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            payload_len: transport_data.len(),
+            arp: None,
+        });
+    }
+
+    Ok(build_transport_packet(
+        src_ip.into(),
+        dst_ip.into(),
+        protocol,
+        transport_data,
+    ))
+}
+
+/// IP basligi cozuldukten sonra transport katmanini (port/bayrak/ICMP) doldur.
+fn build_transport_packet(
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    protocol: Protocol,
+    transport_data: &[u8],
+) -> Packet {
     let (src_port, dst_port) = match protocol {
         Protocol::TCP | Protocol::UDP => parse_ports(transport_data),
         _ => (None, None),
@@ -215,7 +404,7 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
     };
 
     let (icmp_type, icmp_code) = match protocol {
-        Protocol::ICMP => parse_icmp(transport_data),
+        Protocol::ICMP | Protocol::ICMPv6 => parse_icmp(transport_data),
         _ => (None, None),
     };
 
@@ -228,11 +417,14 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
                 transport_data.len().saturating_sub(4)
             }
         }
-        Protocol::UDP | Protocol::ICMP => transport_data.len().saturating_sub(8),
+        Protocol::UDP | Protocol::ICMP | Protocol::ICMPv6 => {
+            transport_data.len().saturating_sub(8)
+        }
+        Protocol::ARP => 0,
         Protocol::Other(_) => transport_data.len(),
     };
 
-    Ok(Packet {
+    Packet {
         src_ip,
         dst_ip,
         protocol,
@@ -242,6 +434,56 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
         icmp_type,
         icmp_code,
         payload_len,
+        arp: None,
+    }
+}
+
+// ───────── ARP Başlığını Çöz ─────────
+// Yalnizca Ethernet + IPv4 ARP (28 bayt) desteklenir.
+fn parse_arp(data: &[u8]) -> Result<Packet, ParseError> {
+    if data.len() < 8 {
+        return Err(ParseError::TooShort("ARP basligi (min 8 bayt)"));
+    }
+
+    let htype = u16::from_be_bytes([data[0], data[1]]);
+    let ptype = u16::from_be_bytes([data[2], data[3]]);
+    let hlen = data[4] as usize;
+    let plen = data[5] as usize;
+    let operation = u16::from_be_bytes([data[6], data[7]]);
+
+    let body_len = 2 * hlen + 2 * plen;
+    if data.len() < 8 + body_len {
+        return Err(ParseError::TooShort("ARP govdesi"));
+    }
+
+    // Yalnizca Ethernet (htype=1) + IPv4 (ptype=0x0800), MAC=6, IP=4.
+    if htype != 1 || ptype != 0x0800 || hlen != 6 || plen != 4 {
+        return Err(ParseError::UnsupportedArp);
+    }
+
+    let mut sha = [0u8; 6];
+    sha.copy_from_slice(&data[8..14]);
+    let spa = Ipv4Addr::new(data[14], data[15], data[16], data[17]);
+
+    let mut tha = [0u8; 6];
+    tha.copy_from_slice(&data[18..24]);
+    let tpa = Ipv4Addr::new(data[24], data[25], data[26], data[27]);
+
+    Ok(Packet {
+        src_ip: spa.into(),
+        dst_ip: tpa.into(),
+        protocol: Protocol::ARP,
+        src_port: None,
+        dst_port: None,
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        payload_len: 0,
+        arp: Some(ArpInfo {
+            sender_mac: MacAddr(sha),
+            target_mac: MacAddr(tha),
+            operation,
+        }),
     })
 }
 
@@ -271,7 +513,7 @@ fn parse_tcp_flags(transport_data: &[u8]) -> Option<TcpFlags> {
     })
 }
 
-// ───────── ICMP Tip ve Kodunu Çöz ─────────
+// ───────── ICMP / ICMPv6 Tip ve Kodunu Çöz ─────────
 fn parse_icmp(transport_data: &[u8]) -> (Option<u8>, Option<u8>) {
     if transport_data.len() < 2 {
         return (None, None);
@@ -299,11 +541,11 @@ mod tests {
         pkt.extend_from_slice(&[0x00, 0x28]); // Total Length = 40
         pkt.extend_from_slice(&[0x00, 0x00]); // Identification
         pkt.extend_from_slice(&[0x00, 0x00]); // Flags + Fragment Offset
-        pkt.push(64);   // TTL
-        pkt.push(6);    // Protocol = TCP
+        pkt.push(64); // TTL
+        pkt.push(6); // Protocol = TCP
         pkt.extend_from_slice(&[0x00, 0x00]); // Header Checksum
         pkt.extend_from_slice(&[192, 168, 1, 100]); // Src IP
-        pkt.extend_from_slice(&[10, 0, 0, 1]);      // Dst IP
+        pkt.extend_from_slice(&[10, 0, 0, 1]); // Dst IP
 
         // TCP portları (ilk 4 bayt)
         pkt.extend_from_slice(&[0x1F, 0x90]); // Src Port = 8080
@@ -315,13 +557,44 @@ mod tests {
         pkt
     }
 
+    /// Ethernet + IPv6 + transport cercevesi kur.
+    /// `next_header`, IPv6 basligindaki ilk Next Header alanidir.
+    fn build_ipv6_frame(next_header: u8, transport: &[u8], payload_len: u16) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&[0xAA; 6]);
+        pkt.extend_from_slice(&[0xBB; 6]);
+        pkt.extend_from_slice(&[0x86, 0xDD]); // IPv6
+
+        pkt.push(0x60); // Version=6
+        pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // Traffic class + flow label
+        pkt.extend_from_slice(&payload_len.to_be_bytes());
+        pkt.push(next_header);
+        pkt.push(64); // Hop limit
+        pkt.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        pkt.extend_from_slice(&"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
+
+        pkt.extend_from_slice(transport);
+        pkt
+    }
+
+    fn build_ipv6_tcp(src_port: u16, dst_port: u16, flags: u8) -> Vec<u8> {
+        let mut tcp = Vec::new();
+        tcp.extend_from_slice(&src_port.to_be_bytes());
+        tcp.extend_from_slice(&dst_port.to_be_bytes());
+        tcp.extend_from_slice(&[0x00; 8]); // Seq + Ack
+        tcp.push(0x50); // Data offset
+        tcp.push(flags);
+        tcp.extend_from_slice(&[0x00; 6]);
+        build_ipv6_frame(6, &tcp, tcp.len() as u16)
+    }
+
     #[test]
     fn test_parse_tcp_packet() {
         let raw = build_fake_tcp_packet();
         let pkt = parse_ethernet(&raw).expect("Parse basarisiz");
 
-        assert_eq!(pkt.src_ip, Ipv4Addr::new(192, 168, 1, 100));
-        assert_eq!(pkt.dst_ip, Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(pkt.src_ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)));
+        assert_eq!(pkt.dst_ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         assert_eq!(pkt.protocol, Protocol::TCP);
         assert_eq!(pkt.src_port, Some(8080));
         assert_eq!(pkt.dst_port, Some(80));
@@ -351,10 +624,24 @@ mod tests {
         pkt.extend_from_slice(&[0x11, 0x5C]); // Port 4444 (Metasploit)
 
         let parsed = parse_packet(&pkt).expect("Loopback parse basarisiz");
-        assert_eq!(parsed.src_ip, Ipv4Addr::new(127, 0, 0, 1));
-        assert_eq!(parsed.dst_ip, Ipv4Addr::new(127, 0, 0, 1));
+        assert_eq!(parsed.src_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(parsed.dst_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
         assert_eq!(parsed.dst_port, Some(4444));
         assert_eq!(parsed.protocol, Protocol::TCP);
+    }
+
+    #[test]
+    fn test_parse_loopback_ipv6_packet() {
+        // Npcap Loopback: AF_INET6 = 23 (little-endian) + IPv6 + TCP
+        let ipv6 = build_ipv6_tcp(50000, 443, 0x10);
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&[0x17, 0x00, 0x00, 0x00]); // AF_INET6 = 23
+        pkt.extend_from_slice(&ipv6[14..]); // Ethernet basligini atla
+
+        let parsed = parse_packet(&pkt).expect("IPv6 loopback parse basarisiz");
+        assert_eq!(parsed.protocol, Protocol::TCP);
+        assert_eq!(parsed.dst_port, Some(443));
+        assert!(matches!(parsed.src_ip, IpAddr::V6(_)));
     }
 
     #[test]
@@ -366,16 +653,16 @@ mod tests {
     #[test]
     fn test_unsupported_ether_type() {
         let mut raw = vec![0u8; 20];
-        raw[12] = 0x86; // EtherType = 0x86DD (IPv6)
-        raw[13] = 0xDD;
+        raw[12] = 0x12; // EtherType = 0x1234 (desteklenmiyor)
+        raw[13] = 0x34;
         assert!(parse_ethernet(&raw).is_err());
     }
 
     #[test]
     fn test_display_packet() {
         let pkt = Packet {
-            src_ip: Ipv4Addr::new(192, 168, 1, 1),
-            dst_ip: Ipv4Addr::new(8, 8, 8, 8),
+            src_ip: Ipv4Addr::new(192, 168, 1, 1).into(),
+            dst_ip: Ipv4Addr::new(8, 8, 8, 8).into(),
             protocol: Protocol::UDP,
             src_port: Some(12345),
             dst_port: Some(53),
@@ -383,6 +670,7 @@ mod tests {
             icmp_type: None,
             icmp_code: None,
             payload_len: 32,
+            arp: None,
         };
         let display = format!("{}", pkt);
         assert!(display.contains("192.168.1.1"));
@@ -434,6 +722,113 @@ mod tests {
         let pkt = parse_packet(&raw).expect("UDP parse basarisiz");
         assert_eq!(pkt.protocol, Protocol::UDP);
         assert_eq!(pkt.payload_len, 5);
+    }
+
+    // ─── IPv6 Testleri ───
+
+    #[test]
+    fn test_ipv6_tcp_parsed() {
+        let raw = build_ipv6_tcp(54321, 22, 0x02); // SYN
+        let pkt = parse_packet(&raw).expect("IPv6 TCP parse basarisiz");
+
+        assert_eq!(pkt.protocol, Protocol::TCP);
+        assert_eq!(pkt.src_ip, "2001:db8::1".parse::<IpAddr>().unwrap());
+        assert_eq!(pkt.dst_ip, "2001:db8::2".parse::<IpAddr>().unwrap());
+        assert_eq!(pkt.src_port, Some(54321));
+        assert_eq!(pkt.dst_port, Some(22));
+        assert!(pkt.tcp_flags.expect("TCP bayraklari yok").syn);
+    }
+
+    #[test]
+    fn test_ipv6_icmpv6_echo_request() {
+        // ICMPv6 Echo Request: type 128, code 0
+        let icmp = [128u8, 0u8, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01];
+        let raw = build_ipv6_frame(58, &icmp, icmp.len() as u16);
+
+        let pkt = parse_packet(&raw).expect("ICMPv6 parse basarisiz");
+        assert_eq!(pkt.protocol, Protocol::ICMPv6);
+        assert_eq!(pkt.icmp_type, Some(128));
+        assert_eq!(pkt.icmp_code, Some(0));
+    }
+
+    #[test]
+    fn test_ipv6_extension_header_skipped() {
+        // Hop-by-hop uzanti basligi (8 bayt) ardindan UDP gelir.
+        let mut ext = Vec::new();
+        ext.push(17); // Next header = UDP
+        ext.push(0); // Hdr Ext Len = 0 -> 8 bayt
+        ext.extend_from_slice(&[0u8; 6]);
+
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&1234u16.to_be_bytes());
+        udp.extend_from_slice(&53u16.to_be_bytes());
+        udp.extend_from_slice(&[0u8; 4]);
+
+        ext.extend_from_slice(&udp);
+        let raw = build_ipv6_frame(0, &ext, ext.len() as u16);
+
+        let pkt = parse_packet(&raw).expect("IPv6 uzanti basligi parse basarisiz");
+        assert_eq!(pkt.protocol, Protocol::UDP);
+        assert_eq!(pkt.dst_port, Some(53));
+    }
+
+    #[test]
+    fn test_ipv6_non_first_fragment_has_no_ports() {
+        // Fragment basligi: offset != 0 -> transport okunmamali.
+        let mut frag = Vec::new();
+        frag.push(6); // Next header = TCP
+        frag.push(0); // Reserved
+        frag.extend_from_slice(&0x0008u16.to_be_bytes()); // offset = 1 (>>3)
+        frag.extend_from_slice(&[0u8; 4]); // Identification
+        frag.extend_from_slice(&[0x00; 20]); // Sahte TCP
+
+        let raw = build_ipv6_frame(44, &frag, frag.len() as u16);
+        let pkt = parse_packet(&raw).expect("IPv6 fragment parse basarisiz");
+
+        assert_eq!(pkt.protocol, Protocol::TCP);
+        assert_eq!(pkt.src_port, None);
+        assert_eq!(pkt.dst_port, None);
+        assert_eq!(pkt.tcp_flags, None);
+    }
+
+    // ─── ARP Testleri ───
+
+    fn build_arp_frame(sender_mac: [u8; 6], sender_ip: [u8; 4], target_ip: [u8; 4]) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&[0xFF; 6]); // broadcast dst
+        pkt.extend_from_slice(&sender_mac);
+        pkt.extend_from_slice(&[0x08, 0x06]); // ARP
+
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // htype = Ethernet
+        pkt.extend_from_slice(&0x0800u16.to_be_bytes()); // ptype = IPv4
+        pkt.push(6); // hlen
+        pkt.push(4); // plen
+        pkt.extend_from_slice(&2u16.to_be_bytes()); // operation = reply
+        pkt.extend_from_slice(&sender_mac);
+        pkt.extend_from_slice(&sender_ip);
+        pkt.extend_from_slice(&[0x00; 6]); // target mac
+        pkt.extend_from_slice(&target_ip);
+        pkt
+    }
+
+    #[test]
+    fn test_arp_packet_parsed() {
+        let raw = build_arp_frame([0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01], [192, 168, 1, 50], [192, 168, 1, 1]);
+        let pkt = parse_packet(&raw).expect("ARP parse basarisiz");
+
+        assert_eq!(pkt.protocol, Protocol::ARP);
+        assert_eq!(pkt.src_ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+        assert_eq!(pkt.dst_ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
+        let arp = pkt.arp.expect("ARP bilgisi yok");
+        assert_eq!(arp.operation, 2);
+        assert_eq!(arp.sender_mac.to_string(), "de:ad:be:ef:00:01");
+    }
+
+    #[test]
+    fn test_arp_truncated_rejected() {
+        let mut raw = build_arp_frame([0xAA; 6], [10, 0, 0, 1], [10, 0, 0, 2]);
+        raw.truncate(20);
+        assert!(parse_packet(&raw).is_err());
     }
 
     // ─── VLAN / Fragment / Padding Testleri ───
@@ -516,7 +911,7 @@ mod tests {
         raw[14 + 7] = 0x01;
 
         let pkt = parse_packet(&raw).expect("Fragment parse basarisiz");
-        assert_eq!(pkt.src_ip, Ipv4Addr::new(192, 168, 1, 100));
+        assert_eq!(pkt.src_ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)));
         assert_eq!(pkt.protocol, Protocol::TCP);
         // Ilk fragment olmadigi icin port/bayrak okunmamali.
         assert_eq!(pkt.src_port, None);

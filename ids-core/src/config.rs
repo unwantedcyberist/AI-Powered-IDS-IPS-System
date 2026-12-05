@@ -1,16 +1,17 @@
 use std::env;
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cidr::{IpMatcher, Ipv4Cidr};
+use crate::cidr::{IpCidr, IpMatcher};
 use crate::logs;
 
 // ───────── Varsayılan Sabitler (Tek Kaynak) ─────────
 pub const DEFAULT_WHITELIST: &[&str] = &[
-    "127.0.0.1",       // Loopback
+    "127.0.0.1",       // IPv4 Loopback
+    "::1",             // IPv6 Loopback
     "8.8.8.8",         // Google DNS
     "8.8.4.4",         // Google DNS ikincil
     "1.1.1.1",         // Cloudflare DNS
@@ -302,9 +303,9 @@ impl IdsConfig {
             let entry = entry.trim();
 
             if entry.contains('/') {
-                match Ipv4Cidr::parse(entry) {
+                match IpCidr::parse(entry) {
                     Ok(cidr) if cidr.covers_all() => warnings.push(format!(
-                        "{}: /0 tum IPv4 trafigini kapsar ({})",
+                        "{}: /0 tum trafigi kapsar ({})",
                         label, cidr
                     )),
                     Ok(_) => {}
@@ -313,7 +314,7 @@ impl IdsConfig {
                         label, e
                     )),
                 }
-            } else if entry.parse::<Ipv4Addr>().is_err() {
+            } else if entry.parse::<IpAddr>().is_err() {
                 warnings.push(format!("{}: gecersiz IP atlandi: {}", label, entry));
             }
         }
@@ -382,6 +383,7 @@ impl IdsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn test_default_config_values() {

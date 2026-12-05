@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use crate::cidr::IpMatcher;
+use crate::cidr::{AsIpAddr, IpMatcher};
 use crate::config::{IdsConfig, PortSeverity};
-use crate::parser::{Packet, Protocol};
+use crate::parser::{MacAddr, Packet, Protocol};
 
 // ───────── Önem Seviyesi ─────────
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -108,7 +108,7 @@ const MAX_TRACKED_ENTRIES: usize = 100_000;
 
 #[derive(Debug)]
 struct FloodTracker {
-    counts: HashMap<Ipv4Addr, Vec<Instant>>,
+    counts: HashMap<IpAddr, Vec<Instant>>,
     threshold: usize,       // kaç paket = alarm
     window: Duration,       // kaç saniye içinde
     max_entries: usize,     // en fazla takip edilen IP
@@ -125,7 +125,9 @@ impl FloodTracker {
     }
 
     /// Bir IP'den gelen olayı kaydet, eşik aşıldıysa true dön
-    fn record(&mut self, ip: Ipv4Addr) -> bool {
+    fn record<A: AsIpAddr>(&mut self, ip: A) -> bool {
+        let ip = ip.as_ip_addr();
+
         // Yeni IP ve kapasite doluysa kaydetme (bellek DoS korumasi).
         if !self.counts.contains_key(&ip) && self.counts.len() >= self.max_entries {
             return false;
@@ -144,8 +146,10 @@ impl FloodTracker {
     }
 
     /// Test için: anında sayaç değerini kontrol et
-    fn count(&self, ip: &Ipv4Addr) -> usize {
-        self.counts.get(ip).map_or(0, |v| v.len())
+    fn count<A: AsIpAddr + ?Sized>(&self, ip: &A) -> usize {
+        self.counts
+            .get(&ip.as_ip_addr())
+            .map_or(0, |v| v.len())
     }
 
     /// Süresi dolmuş eski kayıtları temizle
@@ -190,7 +194,7 @@ impl PortScanThreshold {
 #[derive(Debug)]
 struct PortScanTracker {
     /// (Kaynak IP, Hedef IP) → (hedef portlar listesi, zaman damgaları)
-    scans: HashMap<(Ipv4Addr, Ipv4Addr), Vec<(u16, Instant)>>,
+    scans: HashMap<(IpAddr, IpAddr), Vec<(u16, Instant)>>,
     threshold: PortScanThreshold,
     max_entries: usize,
 }
@@ -213,8 +217,13 @@ impl PortScanTracker {
     }
 
     /// Bir IP çiftinin hedef portunu kaydet, eşik aşıldıysa true dön
-    fn record(&mut self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, dst_port: u16) -> bool {
-        let key = (src_ip, dst_ip);
+    fn record<S: AsIpAddr, D: AsIpAddr>(
+        &mut self,
+        src_ip: S,
+        dst_ip: D,
+        dst_port: u16,
+    ) -> bool {
+        let key = (src_ip.as_ip_addr(), dst_ip.as_ip_addr());
 
         // Yeni IP cifti ve kapasite doluysa kaydetme (bellek DoS korumasi).
         if !self.scans.contains_key(&key) && self.scans.len() >= self.max_entries {
@@ -235,8 +244,14 @@ impl PortScanTracker {
         entries.len() >= self.threshold.threshold
     }
 
-    fn unique_ports(&self, src_ip: &Ipv4Addr, dst_ip: &Ipv4Addr) -> usize {
-        self.scans.get(&(*src_ip, *dst_ip)).map_or(0, |v| v.len())
+    fn unique_ports<S: AsIpAddr + ?Sized, D: AsIpAddr + ?Sized>(
+        &self,
+        src_ip: &S,
+        dst_ip: &D,
+    ) -> usize {
+        self.scans
+            .get(&(src_ip.as_ip_addr(), dst_ip.as_ip_addr()))
+            .map_or(0, |v| v.len())
     }
 
     /// Süresi dolmuş eski kayıtları temizle
@@ -249,13 +264,56 @@ impl PortScanTracker {
     }
 }
 
+// ───────── ARP Sahteleme (Spoofing) Takipçisi ─────────
+/// Ayni IP adresini birden fazla MAC adresiyle gormeyi tespit eder.
+#[derive(Debug)]
+struct ArpTracker {
+    /// IP → (MAC → ilk gorulme zamani)
+    seen: HashMap<IpAddr, HashMap<MacAddr, Instant>>,
+    window: Duration,
+    max_entries: usize,
+}
+
+impl ArpTracker {
+    fn new(window_secs: u64) -> Self {
+        Self {
+            seen: HashMap::new(),
+            window: Duration::from_secs(window_secs),
+            max_entries: MAX_TRACKED_ENTRIES,
+        }
+    }
+
+    /// ARP gonderimini kaydet. Ayni IP farkli bir MAC ile gorulduyse true don.
+    fn record(&mut self, ip: IpAddr, mac: MacAddr) -> bool {
+        if !self.seen.contains_key(&ip) && self.seen.len() >= self.max_entries {
+            return false;
+        }
+
+        let now = Instant::now();
+        let macs = self.seen.entry(ip).or_default();
+        macs.retain(|_, t| now.duration_since(*t) < self.window);
+        macs.insert(mac, now);
+
+        macs.len() > 1
+    }
+
+    fn cleanup(&mut self, now: Instant) {
+        let window = self.window;
+        self.seen.retain(|_, macs| {
+            macs.retain(|_, t| now.duration_since(*t) < window);
+            !macs.is_empty()
+        });
+    }
+}
+
 // ───────── Kural Motoru ─────────
 #[derive(Debug)]
 pub struct RuleEngine {
     icmp_tracker: FloodTracker,
     syn_flood_tracker: FloodTracker,
     port_scan_tracker: PortScanTracker,
-    cooldowns: HashMap<(Ipv4Addr, String), Instant>,
+    arp_tracker: ArpTracker,
+    cooldowns: HashMap<(IpAddr, String), Instant>,
     whitelist: IpMatcher,
     dangerous_ports: Vec<(u16, String, Severity)>,
     last_cleanup: Instant,
@@ -292,6 +350,7 @@ impl RuleEngine {
                 config.port_scan.threshold,
                 config.port_scan.window_secs,
             ),
+            arp_tracker: ArpTracker::new(60),
             cooldowns: HashMap::new(),
             whitelist: config.parse_whitelist(),
             dangerous_ports: config
@@ -347,19 +406,19 @@ impl RuleEngine {
 
     /// Beyaz listeye IP ekle
     #[allow(dead_code)]
-    pub fn add_whitelist(&mut self, ip: Ipv4Addr) {
+    pub fn add_whitelist<A: AsIpAddr>(&mut self, ip: A) {
         self.whitelist.insert(ip);
     }
 
     /// Beyaz listeden tam IP çıkar (CIDR blokları etkilenmez)
     #[allow(dead_code)]
-    pub fn remove_whitelist(&mut self, ip: &Ipv4Addr) -> bool {
+    pub fn remove_whitelist<A: AsIpAddr>(&mut self, ip: &A) -> bool {
         self.whitelist.remove(ip)
     }
 
     /// IP beyaz listede mi kontrol et (tam IP veya CIDR)
     #[allow(dead_code)]
-    pub fn is_whitelisted(&self, ip: &Ipv4Addr) -> bool {
+    pub fn is_whitelisted<A: AsIpAddr + ?Sized>(&self, ip: &A) -> bool {
         self.whitelist.contains(ip)
     }
 
@@ -368,6 +427,7 @@ impl RuleEngine {
         self.icmp_tracker.cleanup(now);
         self.syn_flood_tracker.cleanup(now);
         self.port_scan_tracker.cleanup(now);
+        self.arp_tracker.cleanup(now);
         let cooldown_dur = self.cooldown_duration;
         self.cooldowns.retain(|_, last_time| {
             now.duration_since(*last_time) < cooldown_dur
@@ -397,8 +457,9 @@ impl RuleEngine {
         let syn = self.check_syn_flood(packet).map(|m| ("SYN_FLOOD".to_string(), m));
         let scan = self.check_port_scan(packet).map(|m| ("PORT_SCAN".to_string(), m));
         let icmp = self.check_icmp_flood(packet).map(|m| ("ICMP_FLOOD".to_string(), m));
+        let arp = self.check_arp_spoof(packet).map(|m| ("ARP_SPOOF".to_string(), m));
 
-        let matches: Vec<(String, RuleMatch)> = [dangerous, syn, scan, icmp]
+        let matches: Vec<(String, RuleMatch)> = [dangerous, syn, scan, icmp, arp]
             .into_iter()
             .flatten()
             .collect();
@@ -475,13 +536,13 @@ impl RuleEngine {
 
     // ─── Kural 3: ICMP Flood ───
     fn check_icmp_flood(&mut self, packet: &Packet) -> Option<RuleMatch> {
-        if packet.protocol != Protocol::ICMP {
+        if !matches!(packet.protocol, Protocol::ICMP | Protocol::ICMPv6) {
             return None;
         }
 
-        // Sadece Echo Request (Type 8) paketlerini say; tipi okunamayan
-        // (kesik) ICMP paketleri flood sayacina eklenmez.
-        if packet.icmp_type != Some(8) {
+        // Sadece Echo Request (IPv4 tip 8, ICMPv6 tip 128) paketlerini say;
+        // tipi okunamayan (kesik) ICMP paketleri flood sayacina eklenmez.
+        if !matches!(packet.icmp_type, Some(8) | Some(128)) {
             return None;
         }
 
@@ -519,6 +580,31 @@ impl RuleEngine {
         }
         None
     }
+
+    // ─── Kural 5: ARP Sahteleme (Spoofing) ───
+    fn check_arp_spoof(&mut self, packet: &Packet) -> Option<RuleMatch> {
+        let arp = packet.arp?;
+        if packet.protocol != Protocol::ARP {
+            return None;
+        }
+
+        // 0.0.0.0 kaynakli ARP probe paketleri sahteleme sayilmaz.
+        if packet.src_ip.is_unspecified() {
+            return None;
+        }
+
+        if self.arp_tracker.record(packet.src_ip, arp.sender_mac) {
+            return Some(RuleMatch {
+                rule_name: format!(
+                    "ARP_SPOOF: {} adresi birden fazla MAC ile goruldu (son MAC {})",
+                    packet.src_ip, arp.sender_mac
+                ),
+                severity: Severity::Warn,
+                packet: packet.clone(),
+            });
+        }
+        None
+    }
 }
 
 // ───────── Birim Testleri ─────────
@@ -527,11 +613,12 @@ mod tests {
     use super::*;
     use crate::config::DEFAULT_DANGEROUS_PORTS;
     use crate::parser::TcpFlags;
+    use std::net::Ipv4Addr;
 
     fn make_tcp_packet(src_ip: [u8; 4], dst_port: u16) -> Packet {
         Packet {
-            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
-            dst_ip: Ipv4Addr::new(10, 0, 0, 1),
+            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]).into(),
+            dst_ip: Ipv4Addr::new(10, 0, 0, 1).into(),
             protocol: Protocol::TCP,
             src_port: Some(54321),
             dst_port: Some(dst_port),
@@ -539,13 +626,14 @@ mod tests {
             icmp_type: None,
             icmp_code: None,
             payload_len: 0,
+            arp: None,
         }
     }
 
     fn make_tcp_packet_to_dst(src_ip: [u8; 4], dst_ip: [u8; 4], dst_port: u16) -> Packet {
         Packet {
-            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
-            dst_ip: Ipv4Addr::new(dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3]),
+            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]).into(),
+            dst_ip: Ipv4Addr::new(dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3]).into(),
             protocol: Protocol::TCP,
             src_port: Some(54321),
             dst_port: Some(dst_port),
@@ -553,6 +641,7 @@ mod tests {
             icmp_type: None,
             icmp_code: None,
             payload_len: 0,
+            arp: None,
         }
     }
 
@@ -572,8 +661,8 @@ mod tests {
 
     fn make_icmp_packet(src_ip: [u8; 4]) -> Packet {
         Packet {
-            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
-            dst_ip: Ipv4Addr::new(10, 0, 0, 1),
+            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]).into(),
+            dst_ip: Ipv4Addr::new(10, 0, 0, 1).into(),
             protocol: Protocol::ICMP,
             src_port: None,
             dst_port: None,
@@ -581,6 +670,7 @@ mod tests {
             icmp_type: Some(8),  // Echo Request
             icmp_code: Some(0),
             payload_len: 64,
+            arp: None,
         }
     }
 
@@ -757,8 +847,8 @@ mod tests {
 
     fn make_syn_packet(src_ip: [u8; 4], dst_port: u16) -> Packet {
         Packet {
-            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
-            dst_ip: Ipv4Addr::new(10, 0, 0, 1),
+            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]).into(),
+            dst_ip: Ipv4Addr::new(10, 0, 0, 1).into(),
             protocol: Protocol::TCP,
             src_port: Some(54321),
             dst_port: Some(dst_port),
@@ -766,13 +856,14 @@ mod tests {
             icmp_type: None,
             icmp_code: None,
             payload_len: 0,
+            arp: None,
         }
     }
 
     fn make_syn_ack_packet(src_ip: [u8; 4], dst_port: u16) -> Packet {
         Packet {
-            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
-            dst_ip: Ipv4Addr::new(10, 0, 0, 1),
+            src_ip: Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]).into(),
+            dst_ip: Ipv4Addr::new(10, 0, 0, 1).into(),
             protocol: Protocol::TCP,
             src_port: Some(54321),
             dst_port: Some(dst_port),
@@ -780,6 +871,7 @@ mod tests {
             icmp_type: None,
             icmp_code: None,
             payload_len: 0,
+            arp: None,
         }
     }
 
@@ -981,5 +1073,78 @@ mod tests {
             80
         ));
         assert_eq!(tracker.scans.len(), 1);
+    }
+
+    // ─── ARP ve IPv6 Testleri ───
+
+    fn make_arp_packet(sender_mac: [u8; 6], sender_ip: [u8; 4]) -> Packet {
+        Packet {
+            src_ip: Ipv4Addr::new(sender_ip[0], sender_ip[1], sender_ip[2], sender_ip[3]).into(),
+            dst_ip: Ipv4Addr::new(192, 168, 1, 1).into(),
+            protocol: Protocol::ARP,
+            src_port: None,
+            dst_port: None,
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            payload_len: 0,
+            arp: Some(crate::parser::ArpInfo {
+                sender_mac: MacAddr(sender_mac),
+                target_mac: MacAddr([0x00; 6]),
+                operation: 2,
+            }),
+        }
+    }
+
+    #[test]
+    fn test_arp_spoof_detected() {
+        let mut engine = RuleEngine::new();
+        let ip = [192, 168, 1, 50];
+
+        // Ilk MAC: temiz
+        assert_eq!(
+            engine.evaluate(&make_arp_packet([0xAA; 6], ip)),
+            EvaluationResult::Clean
+        );
+
+        // Ayni IP, farkli MAC: ARP spoof alarmi
+        let result = engine.evaluate(&make_arp_packet([0xBB; 6], ip));
+        assert!(result.is_alarm());
+        if let EvaluationResult::Alarm(m) = result {
+            assert!(m.rule_name.contains("ARP_SPOOF"));
+            assert_eq!(m.severity, Severity::Warn);
+        }
+    }
+
+    #[test]
+    fn test_arp_same_mac_not_alarm() {
+        let mut engine = RuleEngine::new();
+        for _ in 0..10 {
+            assert_eq!(
+                engine.evaluate(&make_arp_packet([0xAA; 6], [192, 168, 1, 51])),
+                EvaluationResult::Clean
+            );
+        }
+    }
+
+    #[test]
+    fn test_icmpv6_echo_flood_detected() {
+        let mut engine = RuleEngine::with_thresholds(3, 10, 10, 10, 100, 10);
+
+        for _ in 0..2 {
+            let mut pkt = make_icmp_packet([10, 0, 0, 9]);
+            pkt.protocol = Protocol::ICMPv6;
+            pkt.icmp_type = Some(128); // ICMPv6 Echo Request
+            assert_eq!(engine.evaluate(&pkt), EvaluationResult::Clean);
+        }
+
+        let mut pkt = make_icmp_packet([10, 0, 0, 9]);
+        pkt.protocol = Protocol::ICMPv6;
+        pkt.icmp_type = Some(128);
+        let result = engine.evaluate(&pkt);
+        assert!(result.is_alarm());
+        if let EvaluationResult::Alarm(m) = result {
+            assert!(m.rule_name.contains("ICMP_FLOOD"));
+        }
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::process::Command;
 
 use crate::logs;
@@ -8,13 +8,22 @@ use crate::logs;
 // NOT: Bu katman yalnizca --enforce bayragi verildiginde ve config'te
 // `ips.dry_run = false` oldugunda gercek kural yazar. Aksi halde
 // `DryRunFirewall` kullanilir ve hicbir sistem komutu calistirilmaz.
+//
+// Her IP icin iki kural yazilir: gelen (`dir=in`) ve giden (`dir=out`).
+// Boylece hem saldirinin geldigi yon hem de makinenin o IP'ye cevap
+// gonderebildigi yon kapatilir.
 
 /// Windows Firewall kural adlarinin zorunlu oneki.
 pub const RULE_PREFIX: &str = "IDS_BLOCK_";
 
-/// Bir IP icin firewall kural adi (ornek: `IDS_BLOCK_203.0.113.5`).
-pub fn rule_name(ip: &Ipv4Addr) -> String {
+/// Gelen trafik kural adi (ornek: `IDS_BLOCK_203.0.113.5`).
+pub fn rule_name(ip: &IpAddr) -> String {
     format!("{}{}", RULE_PREFIX, ip)
+}
+
+/// Giden trafik kural adi (ornek: `IDS_BLOCK_203.0.113.5_out`).
+pub fn rule_name_out(ip: &IpAddr) -> String {
+    format!("{}{}_out", RULE_PREFIX, ip)
 }
 
 /// `netsh ... show rule name=all` ciktisindan `IDS_BLOCK_*` kural adlarini
@@ -32,9 +41,10 @@ fn parse_stale_rule_names(output: &str) -> Vec<String> {
                 return None;
             }
             // Komut enjeksiyonunu onlemek icin yalnizca guvenli karakterler.
+            // IPv6 adreslerindeki ':' karakteri de guvenlidir.
             if !token
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
             {
                 return None;
             }
@@ -47,10 +57,10 @@ fn parse_stale_rule_names(output: &str) -> Vec<String> {
 
 /// Engel katmani soyutlamasi. Gercek uygulama (netsh) ve dry-run ayni arayuzu kullanir.
 pub trait Firewall: fmt::Debug {
-    /// IP'yi engelle. Ayni IP icin tekrar cagrilmasi guvenli olmalidir.
-    fn block(&mut self, ip: Ipv4Addr, reason: &str) -> Result<(), String>;
-    /// Tek IP'nin engelini kaldir.
-    fn unblock(&mut self, ip: Ipv4Addr) -> Result<(), String>;
+    /// IP'yi iki yonde de engelle. Ayni IP icin tekrar cagrilmasi guvenli olmalidir.
+    fn block(&mut self, ip: IpAddr, reason: &str) -> Result<(), String>;
+    /// Tek IP'nin iki yondeki engelini kaldir.
+    fn unblock(&mut self, ip: IpAddr) -> Result<(), String>;
     /// Bu katmanin actigi tum engelleri kaldir (kapanis temizligi).
     fn unblock_all(&mut self) -> Result<(), String>;
     /// Onceki oturumlardan kalan kendi kurallarini sil; silinen sayisini dondur.
@@ -64,9 +74,9 @@ pub trait Firewall: fmt::Debug {
 pub struct DryRunFirewall;
 
 impl Firewall for DryRunFirewall {
-    fn block(&mut self, ip: Ipv4Addr, reason: &str) -> Result<(), String> {
+    fn block(&mut self, ip: IpAddr, reason: &str) -> Result<(), String> {
         logs::warn(&format!(
-            "ENGEL (dry-run): {} - kural={} - {}",
+            "ENGEL (dry-run, in+out): {} - kural={} - {}",
             ip,
             rule_name(&ip),
             reason
@@ -74,8 +84,8 @@ impl Firewall for DryRunFirewall {
         Ok(())
     }
 
-    fn unblock(&mut self, ip: Ipv4Addr) -> Result<(), String> {
-        logs::info(&format!("ENGEL KALDIRILDI (dry-run): {}", ip));
+    fn unblock(&mut self, ip: IpAddr) -> Result<(), String> {
+        logs::info(&format!("ENGEL KALDIRILDI (dry-run, in+out): {}", ip));
         Ok(())
     }
 
@@ -96,7 +106,7 @@ impl Firewall for DryRunFirewall {
 /// Windows Firewall'a `netsh advfirewall` ile kural yazan uygulama.
 #[derive(Debug, Default)]
 pub struct NetshFirewall {
-    active: HashSet<Ipv4Addr>,
+    active: HashSet<IpAddr>,
 }
 
 impl NetshFirewall {
@@ -104,15 +114,14 @@ impl NetshFirewall {
         Self::default()
     }
 
-    /// Kural ekleme argumanlari (saf fonksiyon; test edilebilir, komut calistirmaz).
-    pub fn add_args(ip: Ipv4Addr) -> Vec<String> {
+    fn add_rule_args(ip: IpAddr, dir: &str, name: String) -> Vec<String> {
         vec![
             "advfirewall".to_string(),
             "firewall".to_string(),
             "add".to_string(),
             "rule".to_string(),
-            format!("name={}", rule_name(&ip)),
-            "dir=in".to_string(),
+            format!("name={}", name),
+            format!("dir={}", dir),
             "action=block".to_string(),
             format!("remoteip={}", ip),
             "enable=yes".to_string(),
@@ -120,15 +129,34 @@ impl NetshFirewall {
         ]
     }
 
-    /// Kural silme argumanlari (saf fonksiyon).
-    pub fn delete_args(ip: Ipv4Addr) -> Vec<String> {
+    fn delete_rule_args(name: String) -> Vec<String> {
         vec![
             "advfirewall".to_string(),
             "firewall".to_string(),
             "delete".to_string(),
             "rule".to_string(),
-            format!("name={}", rule_name(&ip)),
+            format!("name={}", name),
         ]
+    }
+
+    /// Gelen trafik kurali argumanlari (saf fonksiyon; test edilebilir).
+    pub fn add_args(ip: IpAddr) -> Vec<String> {
+        Self::add_rule_args(ip, "in", rule_name(&ip))
+    }
+
+    /// Giden trafik kurali argumanlari (saf fonksiyon).
+    pub fn add_args_out(ip: IpAddr) -> Vec<String> {
+        Self::add_rule_args(ip, "out", rule_name_out(&ip))
+    }
+
+    /// Gelen trafik kurali silme argumanlari (saf fonksiyon).
+    pub fn delete_args(ip: IpAddr) -> Vec<String> {
+        Self::delete_rule_args(rule_name(&ip))
+    }
+
+    /// Giden trafik kurali silme argumanlari (saf fonksiyon).
+    pub fn delete_args_out(ip: IpAddr) -> Vec<String> {
+        Self::delete_rule_args(rule_name_out(&ip))
     }
 
     fn run(args: &[String]) -> Result<(), String> {
@@ -159,15 +187,23 @@ impl NetshFirewall {
 }
 
 impl Firewall for NetshFirewall {
-    fn block(&mut self, ip: Ipv4Addr, reason: &str) -> Result<(), String> {
+    fn block(&mut self, ip: IpAddr, reason: &str) -> Result<(), String> {
         if self.active.contains(&ip) {
             return Ok(());
         }
 
+        // Gelen kural
         Self::run(&Self::add_args(ip))?;
+
+        // Giden kural; basarisiz olursa gelen kurali geri al.
+        if let Err(e) = Self::run(&Self::add_args_out(ip)) {
+            let _ = Self::run(&Self::delete_args(ip));
+            return Err(e);
+        }
+
         self.active.insert(ip);
         logs::warn(&format!(
-            "ENGEL (firewall): {} - kural={} - {}",
+            "ENGEL (firewall, in+out): {} - kural={} - {}",
             ip,
             rule_name(&ip),
             reason
@@ -175,15 +211,16 @@ impl Firewall for NetshFirewall {
         Ok(())
     }
 
-    fn unblock(&mut self, ip: Ipv4Addr) -> Result<(), String> {
+    fn unblock(&mut self, ip: IpAddr) -> Result<(), String> {
         if !self.active.contains(&ip) {
             return Ok(());
         }
 
         Self::run(&Self::delete_args(ip))?;
+        Self::run(&Self::delete_args_out(ip))?;
         self.active.remove(&ip);
         logs::info(&format!(
-            "ENGEL KALDIRILDI (firewall): {} - kural={}",
+            "ENGEL KALDIRILDI (firewall, in+out): {} - kural={}",
             ip,
             rule_name(&ip)
         ));
@@ -191,7 +228,7 @@ impl Firewall for NetshFirewall {
     }
 
     fn unblock_all(&mut self) -> Result<(), String> {
-        let ips: Vec<Ipv4Addr> = self.active.iter().copied().collect();
+        let ips: Vec<IpAddr> = self.active.iter().copied().collect();
         let mut errors = Vec::new();
 
         for ip in ips {
@@ -219,14 +256,7 @@ impl Firewall for NetshFirewall {
 
         let mut removed = 0;
         for name in names {
-            let args = vec![
-                "advfirewall".to_string(),
-                "firewall".to_string(),
-                "delete".to_string(),
-                "rule".to_string(),
-                format!("name={}", name),
-            ];
-            Self::run(&args)?;
+            Self::run(&Self::delete_rule_args(name))?;
             removed += 1;
         }
 
@@ -242,20 +272,26 @@ impl Firewall for NetshFirewall {
 mod tests {
     use super::*;
 
+    fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+    }
+
     #[test]
     fn test_rule_name_prefix() {
-        let ip = Ipv4Addr::new(203, 0, 113, 5);
+        let ip = ip4(203, 0, 113, 5);
         assert_eq!(rule_name(&ip), "IDS_BLOCK_203.0.113.5");
+        assert_eq!(rule_name_out(&ip), "IDS_BLOCK_203.0.113.5_out");
         assert!(rule_name(&ip).starts_with(RULE_PREFIX));
     }
 
     #[test]
     fn test_add_args_contains_name_and_remoteip() {
-        let ip = Ipv4Addr::new(198, 51, 100, 7);
+        let ip = ip4(198, 51, 100, 7);
         let args = NetshFirewall::add_args(ip);
 
         assert!(args.contains(&"add".to_string()));
         assert!(args.contains(&"action=block".to_string()));
+        assert!(args.contains(&"dir=in".to_string()));
         assert!(args.contains(&"name=IDS_BLOCK_198.51.100.7".to_string()));
         assert!(args.contains(&"remoteip=198.51.100.7".to_string()));
         // Kural adi her zaman onekli olmali
@@ -264,18 +300,40 @@ mod tests {
     }
 
     #[test]
+    fn test_add_args_out_is_bidirectional() {
+        let ip = ip4(198, 51, 100, 7);
+        let args = NetshFirewall::add_args_out(ip);
+
+        assert!(args.contains(&"dir=out".to_string()));
+        assert!(args.contains(&"action=block".to_string()));
+        assert!(args.contains(&"name=IDS_BLOCK_198.51.100.7_out".to_string()));
+        assert!(args.contains(&"remoteip=198.51.100.7".to_string()));
+    }
+
+    #[test]
+    fn test_add_args_supports_ipv6() {
+        let ip: IpAddr = "2001:db8::5".parse().unwrap();
+        let args = NetshFirewall::add_args(ip);
+        assert!(args.contains(&"remoteip=2001:db8::5".to_string()));
+        assert!(args.contains(&"name=IDS_BLOCK_2001:db8::5".to_string()));
+    }
+
+    #[test]
     fn test_delete_args_uses_same_rule_name() {
-        let ip = Ipv4Addr::new(198, 51, 100, 8);
+        let ip = ip4(198, 51, 100, 8);
         let args = NetshFirewall::delete_args(ip);
         assert!(args.contains(&"delete".to_string()));
         assert!(args.contains(&"name=IDS_BLOCK_198.51.100.8".to_string()));
+
+        let out = NetshFirewall::delete_args_out(ip);
+        assert!(out.contains(&"name=IDS_BLOCK_198.51.100.8_out".to_string()));
     }
 
     #[test]
     fn test_dry_run_firewall_never_real() {
         let mut fw = DryRunFirewall;
         assert!(!fw.is_real());
-        let ip = Ipv4Addr::new(203, 0, 113, 9);
+        let ip = ip4(203, 0, 113, 9);
         assert!(fw.block(ip, "TEST").is_ok());
         assert!(fw.unblock(ip).is_ok());
         assert!(fw.unblock_all().is_ok());
@@ -287,7 +345,7 @@ mod tests {
         let output = r#"
 Kural Adi:                            IDS_BLOCK_203.0.113.5
 Etkin:                                Evet
-Kural Adi:                            IDS_BLOCK_198.51.100.7
+Kural Adi:                            IDS_BLOCK_198.51.100.7_out
 
 Rule Name:                            IDS_BLOCK_203.0.113.5
 Rule Name:                            BenimKuralim
@@ -297,7 +355,7 @@ Rule Name:                            BenimKuralim
             names,
             vec![
                 "IDS_BLOCK_203.0.113.5".to_string(),
-                "IDS_BLOCK_198.51.100.7".to_string(),
+                "IDS_BLOCK_198.51.100.7_out".to_string(),
             ]
         );
     }
@@ -306,6 +364,15 @@ Rule Name:                            BenimKuralim
     fn test_parse_stale_rule_names_rejects_unsafe_tokens() {
         let output = "Kural Adi: IDS_BLOCK_1.2.3.4;rm\nKural Adi: IDS_BLOCK_\n";
         assert!(parse_stale_rule_names(output).is_empty());
+    }
+
+    #[test]
+    fn test_parse_stale_rule_names_accepts_ipv6_colons() {
+        let output = "Kural Adi: IDS_BLOCK_2001:db8::5\n";
+        assert_eq!(
+            parse_stale_rule_names(output),
+            vec!["IDS_BLOCK_2001:db8::5".to_string()]
+        );
     }
 
     #[test]

@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use crate::cidr::IpMatcher;
+use crate::cidr::{AsIpAddr, IpMatcher};
 use crate::config::IdsConfig;
 use crate::firewall::{DryRunFirewall, Firewall};
 use crate::logs;
-use crate::parser::Packet;
+use crate::parser::{Packet, Protocol};
 use crate::rules::{severity_from_config, Severity};
 
 // NOT: Kaynak IP sahteleme (spoofing) riski vardir; saldirgan kendi IP'si
@@ -22,7 +22,7 @@ use crate::rules::{severity_from_config, Severity};
 /// Engellenen tek bir IP'nin kaydi.
 #[derive(Debug, Clone)]
 pub struct BlockRecord {
-    pub ip: Ipv4Addr,
+    pub ip: IpAddr,
     pub reason: String,
     pub expires_at: Instant,
     pub dry_run: bool,
@@ -61,7 +61,7 @@ pub struct IpsEngine {
     block_duration: Duration,
     max_blocked: usize,
     min_block_severity: Severity,
-    blocked: HashMap<Ipv4Addr, BlockRecord>,
+    blocked: HashMap<IpAddr, BlockRecord>,
     protected: IpMatcher,
     firewall: Box<dyn Firewall>,
 }
@@ -105,17 +105,23 @@ impl IpsEngine {
     }
 
     /// IP su an engelli mi?
-    pub fn is_blocked(&self, ip: &Ipv4Addr) -> bool {
-        self.blocked.contains_key(ip)
+    pub fn is_blocked<A: AsIpAddr + ?Sized>(&self, ip: &A) -> bool {
+        self.blocked.contains_key(&ip.as_ip_addr())
     }
 
     /// IP korumali mi (beyaz liste/CIDR, kendi IP, gateway, DNS, ozel adresler)?
-    pub fn is_protected(&self, ip: &Ipv4Addr) -> bool {
-        self.protected.contains(ip)
-            || ip.is_loopback()
-            || ip.is_broadcast()
-            || ip.is_multicast()
-            || ip.is_unspecified()
+    pub fn is_protected<A: AsIpAddr + ?Sized>(&self, ip: &A) -> bool {
+        let ip = ip.as_ip_addr();
+        if self.protected.contains(&ip) || ip.is_loopback() || ip.is_multicast() || ip.is_unspecified()
+        {
+            return true;
+        }
+
+        // IPv4 broadcast adresi; IPv6'da broadcast kavrami yok.
+        match ip {
+            IpAddr::V4(v4) => v4.is_broadcast(),
+            IpAddr::V6(_) => false,
+        }
     }
 
     /// Bir alarm icin kaynak IP'yi engelle.
@@ -132,6 +138,12 @@ impl IpsEngine {
         severity: Severity,
     ) -> Option<BlockRecord> {
         if !self.enabled {
+            return None;
+        }
+
+        // ARP sahtelemesi L2 katmanindadir; IP tabanli firewall kurali ise yaramaz.
+        // Yalnizca alarm loglanir, engel uygulanmaz.
+        if packet.protocol == Protocol::ARP {
             return None;
         }
 
@@ -183,9 +195,9 @@ impl IpsEngine {
 
     /// Suresi dolan engelleri kaldir; kaldirilan IP'leri dondur.
     /// Sniffer dongusunde periyodik olarak cagrilmalidir.
-    pub fn tick(&mut self) -> Vec<Ipv4Addr> {
+    pub fn tick(&mut self) -> Vec<IpAddr> {
         let now = Instant::now();
-        let expired: Vec<Ipv4Addr> = self
+        let expired: Vec<IpAddr> = self
             .blocked
             .iter()
             .filter(|(_, record)| now >= record.expires_at)
@@ -224,11 +236,12 @@ impl IpsEngine {
 mod tests {
     use super::*;
     use crate::parser::Protocol;
+    use std::net::Ipv4Addr;
 
     fn packet(src: [u8; 4]) -> Packet {
         Packet {
-            src_ip: Ipv4Addr::new(src[0], src[1], src[2], src[3]),
-            dst_ip: Ipv4Addr::new(192, 168, 1, 1),
+            src_ip: Ipv4Addr::new(src[0], src[1], src[2], src[3]).into(),
+            dst_ip: Ipv4Addr::new(192, 168, 1, 1).into(),
             protocol: Protocol::TCP,
             src_port: Some(40000),
             dst_port: Some(80),
@@ -236,6 +249,7 @@ mod tests {
             icmp_type: None,
             icmp_code: None,
             payload_len: 0,
+            arp: None,
         }
     }
 
@@ -317,7 +331,7 @@ mod tests {
             cfg.ips.block_duration_secs = 0;
         });
 
-        let ip = Ipv4Addr::new(203, 0, 113, 9);
+        let ip: IpAddr = Ipv4Addr::new(203, 0, 113, 9).into();
         assert!(engine
             .handle_alarm(&packet([203, 0, 113, 9]), "TEST", Severity::Alert)
             .is_some());
@@ -378,11 +392,11 @@ mod tests {
     struct FailingFirewall;
 
     impl Firewall for FailingFirewall {
-        fn block(&mut self, _ip: Ipv4Addr, _reason: &str) -> Result<(), String> {
+        fn block(&mut self, _ip: IpAddr, _reason: &str) -> Result<(), String> {
             Err("test hatasi".to_string())
         }
 
-        fn unblock(&mut self, _ip: Ipv4Addr) -> Result<(), String> {
+        fn unblock(&mut self, _ip: IpAddr) -> Result<(), String> {
             Ok(())
         }
 
