@@ -429,7 +429,7 @@ fn build_transport_packet(
 
     // ND (Neighbor Discovery) mesajlarini ozel olarak isle
     let nd = if protocol == Protocol::ICMPv6
-        && matches!(icmp_type, Some(133 | 134 | 135 | 136 | 137))
+        && matches!(icmp_type, Some(133..=137))
     {
         parse_nd(transport_data, icmp_type.unwrap())
     } else {
@@ -532,7 +532,7 @@ fn parse_nd(transport_data: &[u8], icmp_type: u8) -> Option<NdInfo> {
         return None;
     }
 
-    let target_ip = if matches!(icmp_type, 135 | 136 | 137) {
+    let target_ip = if matches!(icmp_type, 135..=137) {
         let mut addr = [0u8; 16];
         addr.copy_from_slice(&transport_data[8..24]);
         Some(Ipv6Addr::from(addr))

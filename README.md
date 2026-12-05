@@ -55,6 +55,8 @@ Gerçek kural yalnızca `--enforce` **ve** `ips.dry_run = false` iken yazılır.
 | Anahtar | Açıklama | Varsayılan |
 |---------|----------|------------|
 | `cooldown_secs` | Aynı IP + kural için alarm bekleme süresi | `30` |
+| `log_path` | Log dosyası yolu | `"ids.log"` |
+| `alarm_rate_limit` | Saniyede en fazla alarm sayısı (`0` = sınırsız) | `0` |
 | `whitelist` | Alarm üretmeyecek kaynak IP/CIDR listesi | DNS + loopback |
 | `[ips].enabled` | IPS motoru açık/kapalı | `true` |
 | `[ips].dry_run` | Yalnızca logla, firewall'a dokunma | `true` |
@@ -91,14 +93,15 @@ Akış: `main` → `config` → `RuleEngine` + `IpsEngine` → `sniffer` →
 
 ## Test
 
-- `cargo test`: 89 birim testi (parser, CIDR, config, kurallar, IPS, firewall)
-- `cargo run -- --test`: Test 1–14 uçtan uca senaryolar
+- `cargo test`: 93 birim testi (parser, CIDR, config, kurallar, IPS, firewall)
+- `cargo run -- --test`: Test 1–15 uçtan uca senaryolar
 - Kali ile saldırı testi: [`docs/kali-test.md`](docs/kali-test.md)
 
 ## Bilinen sınırlar
 
-- ARP sahtelemesi yalnızca alarm (`ARP_SPOOF`) üretir; L2 katmanında aktif
-  savunma yoktur. IPv6 Neighbor Discovery (NA/NS) sahtelemesi tespit edilmez.
+- ARP ve IPv6 ND (NS/NA) sahtelemesi yalnızca alarm (`ARP_SPOOF`, `ND_SPOOF`)
+  üretir; L2 katmanında aktif savunma yoktur. Sahte Router Advertisement (RA) /
+  Redirect koruması henüz yoktur.
 - Firewall kuralı hem **gelen** (`dir=in`) hem **giden** (`dir=out`) trafiği
   engeller; her IP için iki kural yazılır.
 - Engeller kalıcı değildir; uygulama kapanınca temizlenir. Çökme sonrası

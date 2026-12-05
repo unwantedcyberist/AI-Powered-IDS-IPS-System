@@ -18,7 +18,7 @@
 - **CIDR beyaz liste**: `cidr.rs` (`Ipv4Cidr`, `Ipv6Cidr`, `IpCidr`, `IpMatcher`); `whitelist`, `local_ips`, `gateway`, `dns_servers` hem tek IP hem IPv4/IPv6 `adres/önek` kabul eder.
 - **Tek noktadan doğrulama**: IP/CIDR listeleri `validate()` içinde kontrol edilir (geçersiz girdi ve `/0` uyarısı bir kez loglanır; motorlar sessizce atlar).
 - **Log/temizlik**: `BlockRecord` için `Display` + yukarı yuvarlanan `remaining_secs`.
-- **Test modu**: Test 9 (IPS + severity), Test 10 (config doğrulama), Test 11 (CIDR beyaz liste), Test 12 (port severity), Test 13 (firewall öneki + `--enforce` kapısı), Test 14 (IPv6/ICMPv6 flood + ARP spoof).
+- **Test modu**: Test 9 (IPS + severity), Test 10 (config doğrulama), Test 11 (CIDR beyaz liste), Test 12 (port severity), Test 13 (firewall öneki + `--enforce` kapısı), Test 14 (IPv6/ICMPv6 flood + ARP spoof), Test 15 (IPv6 `ND_SPOOF` + `alarm_rate_limit`).
 - **Yanlış pozitif azaltma**: `dangerous_ports` port bazında `severity` alır (`alert`/`warn`/`info`, varsayılan `alert`); 5555 ve 8443 varsayılan olarak `warn`.
 - **Parser sertleştirme**: 802.1Q/QinQ VLAN etiketleri, IPv6 uzantı başlıkları, IPv4/IPv6 ilk olmayan fragmentlerde port/bayrak okumama, IPv4 `total length` ile Ethernet padding'ini dışlama.
 - **Kural doğruluğu**: Port tarama yalnızca ACK'siz bağlantı denemelerini sayar; ICMP flood yalnızca Echo Request (IPv4 tip 8, ICMPv6 tip 128) sayar.
@@ -27,7 +27,7 @@
 - **CLI**: `--version`, `--check-config`, `--filter <bpf>`, arayüzü indeks veya isimle seçme; yardım metni güncel.
 - **Gözlemlenebilirlik**: Çözülemeyen paket sayacı, `pcap istatistik` (alınan/düşen) satırı, 10 MB üzerinde zaman damgalı log rotation.
 - **Dokümantasyon**: `README.md` (kurulum, kullanım, config referansı, sınırlar) ve `docs/kali-test.md` (Kali dry-run + `--enforce` testi, yer tutuculu).
-- **Testler**: 93 birim testi + `--test` Test 1-14 geçiyor; `cargo check` uyarısız.
+- **Testler**: 93 birim testi + `--test` Test 1-15 geçiyor; `cargo check` ve `cargo clippy` uyarısız.
 
 ## Bilinen riskler / sıradaki
 - Gerçek `--enforce` denemesi henüz yapılmadı; `NetshFirewall` yönetici ister ve test ağında denenmeli.

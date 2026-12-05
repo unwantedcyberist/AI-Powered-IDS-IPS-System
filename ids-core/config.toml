@@ -3,6 +3,12 @@
 # Ayni IP ve kural icin tekrar alarm vermeden once beklenecek sure (saniye)
 cooldown_secs = 30
 
+# Log dosyasi yolu
+log_path = "ids.log"
+
+# Saniyede uretilecek maksimum alarm sayisi (0 = sinirsiz)
+alarm_rate_limit = 0
+
 # Guvenilir IP adresleri (bu adreslerden gelen trafik alarm uretmez)
 # Tek IP veya CIDR bloklari yazilabilir: "192.168.1.0/24", "2001:db8::/32"
 whitelist = [

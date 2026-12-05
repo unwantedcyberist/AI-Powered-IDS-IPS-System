@@ -239,6 +239,7 @@ fn check_config(path: &std::path::Path) -> bool {
     match config::IdsConfig::from_toml_str(&content) {
         Ok(mut cfg) => {
             let warnings = cfg.validate();
+            logs::set_log_path(&cfg.log_path);
             for warning in &warnings {
                 logs::warn(warning);
             }
@@ -444,6 +445,7 @@ fn run_tests(cfg_path: &std::path::Path) {
     // Test 8: Yapılandırma Dosyası (config.toml / IdsConfig)
     logs::info("--- Test 8: Yapilandirma (config.toml) ---");
     let cfg = config::IdsConfig::load_or_default(cfg_path);
+    logs::set_log_path(&cfg.log_path);
     let mut cfg_engine = rules::RuleEngine::from_config(&cfg);
     let cfg_test_pkt = parser::Packet {
         src_ip: ip4(10, 0, 0, 99),
@@ -725,6 +727,43 @@ fn run_tests(cfg_path: &std::path::Path) {
         ));
     }
 
+    // Test 15: IPv6 ND sahteleme (ND_SPOOF) ve alarm_rate_limit
+    logs::info("--- Test 15: IPv6 ND sahteleme ve alarm hiz siniri ---");
+    let mut nd_engine = rules::RuleEngine::new();
+    let nd_first = parser::parse_packet(&build_test_ipv6_na([0x11; 6]));
+    let nd_second = parser::parse_packet(&build_test_ipv6_na([0x22; 6]));
+    let nd_ok = match (nd_first, nd_second) {
+        (Ok(first), Ok(second)) => {
+            let clean = nd_engine.evaluate(&first) == rules::EvaluationResult::Clean;
+            let spoof = match nd_engine.evaluate(&second) {
+                rules::EvaluationResult::Alarm(m) => {
+                    m.severity == rules::Severity::Warn && m.rule_name.contains("ND_SPOOF")
+                }
+                _ => false,
+            };
+            clean && spoof
+        }
+        _ => false,
+    };
+
+    let rate_cfg = config::IdsConfig {
+        alarm_rate_limit: 1,
+        ..config::IdsConfig::default()
+    };
+    let mut rate_engine = rules::RuleEngine::from_config(&rate_cfg);
+    let rate_ok = rate_engine.evaluate(&evil).is_alarm()
+        && rate_engine.evaluate(&cfg_test_pkt) == rules::EvaluationResult::Suppressed
+        && rate_engine.evaluate(&normal) == rules::EvaluationResult::Clean;
+
+    if nd_ok && rate_ok {
+        logs::alert(">> Test 15 Sonucu: IPv6 ND_SPOOF ve alarm_rate_limit basarili.");
+    } else {
+        logs::warn(&format!(
+            ">> Test 15 Sonucu: Test basarisiz (nd={}, rate_limit={})",
+            nd_ok, rate_ok
+        ));
+    }
+
     logs::info("Testler tamamlandi.");
 }
 
@@ -805,5 +844,32 @@ fn build_test_arp(sender_mac: [u8; 6]) -> Vec<u8> {
     pkt.extend_from_slice(&sender_ip);
     pkt.extend_from_slice(&[0x00; 6]); // Hedef MAC
     pkt.extend_from_slice(&target_ip);
+    pkt
+}
+
+/// Ethernet + IPv6 + ICMPv6 Neighbor Advertisement (tip 136) test cercevesi.
+fn build_test_ipv6_na(target_mac: [u8; 6]) -> Vec<u8> {
+    let mut na = vec![0u8; 32];
+    na[0] = 136; // Neighbor Advertisement
+    na[4] = 0x60; // Solicited + Override
+    na[8] = 0xfe;
+    na[9] = 0x80;
+    na[23] = 0x01; // Target IP: fe80::1
+    na[24] = 2;    // Option: Target Link-Layer Address
+    na[25] = 1;    // Length: 8 bayt
+    na[26..32].copy_from_slice(&target_mac);
+
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&[0x33, 0x33, 0x00, 0x00, 0x00, 0x01]);
+    pkt.extend_from_slice(&target_mac);
+    pkt.extend_from_slice(&[0x86, 0xDD]); // IPv6
+    pkt.push(0x60);
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
+    pkt.extend_from_slice(&(na.len() as u16).to_be_bytes());
+    pkt.push(58); // Next Header = ICMPv6
+    pkt.push(255); // Hop limit (ND standardi)
+    pkt.extend_from_slice(&"fe80::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    pkt.extend_from_slice(&"ff02::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    pkt.extend_from_slice(&na);
     pkt
 }

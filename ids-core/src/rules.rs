@@ -1293,8 +1293,10 @@ mod tests {
 
     #[test]
     fn test_alarm_rate_limit_only_limits_alarms() {
-        let mut cfg = IdsConfig::default();
-        cfg.alarm_rate_limit = 1;
+        let cfg = IdsConfig {
+            alarm_rate_limit: 1,
+            ..IdsConfig::default()
+        };
         let mut engine = RuleEngine::from_config(&cfg);
 
         let evil1 = make_tcp_packet([10, 0, 0, 1], 4444);
