@@ -6,14 +6,18 @@ IDS/IPS. Varsayılan olarak **dry-run** çalışır: hiçbir firewall kuralı ya
 
 ## Özellikler
 
-- Ethernet, 802.1Q/QinQ VLAN, loopback ve ham IPv4 paket çözümleme
-- IPv4 fragment farkındalığı (ilk olmayan fragmentlerde port okunmaz)
-- Kurallar: zararlı port, port tarama, ICMP flood, SYN flood
+- Ethernet, 802.1Q/QinQ VLAN, loopback ve ham IPv4/IPv6 paket çözümleme
+- IPv6 uzantı başlıkları (hop-by-hop, routing, fragment, dest-options, AH)
+- ICMPv6 Echo Request (tip 128) flood tespiti
+- ARP çözümleme ve ARP sahteleme (aynı IP, farklı MAC) tespiti
+- IPv4/IPv6 fragment farkındalığı (ilk olmayan fragmentlerde port okunmaz)
+- Kurallar: zararlı port, port tarama, ICMP/ICMPv6 flood, SYN flood, ARP spoof
 - Port bazlı önem seviyesi (`alert` / `warn` / `info`)
-- IP ve CIDR beyaz liste; yerel IP, gateway ve DNS koruması
+- IPv4/IPv6 tam IP ve CIDR beyaz liste; yerel IP, gateway ve DNS koruması
 - Cooldown ile alarm tekrarını bastırma
 - IPS: süreli engel, kapasite sınırı, dry-run / gerçek firewall seçimi
 - Windows Firewall entegrasyonu (`netsh advfirewall`, `IDS_BLOCK_*` öneki)
+- **Çift yönlü engelleme**: her IP için `dir=in` + `dir=out` kuralı
 - Konsol + `ids.log` kaydı
 
 ## Gereksinimler
@@ -74,9 +78,9 @@ Sıfır eşik/pencere değerleri uyarı ile varsayılana çekilir.
 |-------|-------|
 | `src/main.rs` | CLI, mod seçimi, test senaryoları |
 | `src/config.rs` | TOML okuma/doğrulama, varsayılanlar |
-| `src/cidr.rs` | IPv4 CIDR ve IP eşleştirici |
-| `src/parser.rs` | Ethernet/VLAN/loopback/IPv4 → `Packet` |
-| `src/rules.rs` | `RuleEngine`: tespit, cooldown, beyaz liste |
+| `src/cidr.rs` | IPv4/IPv6 CIDR ve IP eşleştirici |
+| `src/parser.rs` | Ethernet/VLAN/loopback/IPv4/IPv6/ARP → `Packet` |
+| `src/rules.rs` | `RuleEngine`: tespit, cooldown, beyaz liste, ARP spoof |
 | `src/ips.rs` | `IpsEngine`: süreli engel takibi |
 | `src/firewall.rs` | `Firewall` trait, dry-run ve `netsh` uygulaması |
 | `src/sniffer.rs` | Npcap yakalama döngüsü, Ctrl+C, periyodik `tick` |
@@ -87,21 +91,23 @@ Akış: `main` → `config` → `RuleEngine` + `IpsEngine` → `sniffer` →
 
 ## Test
 
-- `cargo test`: 73 birim testi (parser, CIDR, config, kurallar, IPS, firewall)
-- `cargo run -- --test`: Test 1–13 uçtan uca senaryolar
+- `cargo test`: 89 birim testi (parser, CIDR, config, kurallar, IPS, firewall)
+- `cargo run -- --test`: Test 1–14 uçtan uca senaryolar
 - Kali ile saldırı testi: [`docs/kali-test.md`](docs/kali-test.md)
 
 ## Bilinen sınırlar
 
-- Yalnızca IPv4; IPv6 ve ARP tespiti yok.
-- Firewall kuralı yalnızca **gelen** trafiği engeller (`dir=in`).
+- ARP sahtelemesi yalnızca alarm (`ARP_SPOOF`) üretir; L2 katmanında aktif
+  savunma yoktur. IPv6 Neighbor Discovery (NA/NS) sahtelemesi tespit edilmez.
+- Firewall kuralı hem **gelen** (`dir=in`) hem **giden** (`dir=out`) trafiği
+  engeller; her IP için iki kural yazılır.
 - Engeller kalıcı değildir; uygulama kapanınca temizlenir. Çökme sonrası
   kalan `IDS_BLOCK_*` kuralları bir sonraki gerçek mod başlangıcında otomatik
   silinir, ancak aynı anda tek örnek çalıştırılmalıdır.
 - Kaynak IP sahteleme (spoofing) engellemeyi atlatabilir.
 - Yakalama tek iş parçacığında çalışır; yüksek trafikte paket kaybı olabilir
   (`pcap istatistik` satırından izlenebilir).
-- `max_blocked_ips` çok yüksekse her IP için ayrı `netsh` çağrısı sistemi yavaşlatır.
+- `max_blocked_ips` çok yüksekse her IP için iki `netsh` çağrısı sistemi yavaşlatır.
 - `ids.log` 10 MB'a ulaşınca `ids.log.<zaman>` olarak döndürülür; eski dosyalar
   otomatik silinmez.
 

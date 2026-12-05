@@ -11,10 +11,13 @@ yalnızca tespit ve log akışı doğrulanır.
 | Yer tutucu | Anlamı | Örnek |
 |------------|--------|-------|
 | `<WIN_IP>` | IDS'in çalıştığı Windows makinesinin test ağı IP'si | `192.168.1.10` |
+| `<WIN_IPV6>` | Windows makinesinin IPv6 adresi (varsa) | `fe80::1` |
 | `<KALI_IP>` | Kali makinesinin test ağı IP'si | `192.168.1.50` |
+| `<GATEWAY_IP>` | Test ağının gateway IP'si | `192.168.1.1` |
 | `<IFACE_NO>` | Windows'ta dinlenecek arayüz numarası | `3` |
 
-Kali IP'sini kendi makinende `ip -4 addr show` ile, Windows'ta `ipconfig` ile bul.
+Kali IP'sini kendi makinende `ip -4 addr show` ile, IPv6 adresini
+`ip -6 addr show` ile, Windows'ta `ipconfig` ile bul.
 
 ## 1. Windows tarafını hazırla
 
@@ -97,6 +100,33 @@ nmap -Pn -p 4444 <WIN_IP>
 
 Beklenen: `[ALERT] ZARARLI_PORT: Metasploit varsayilan port (port 4444)`
 
+### 2.5 IPv6 ICMPv6 flood (ICMP_FLOOD, ALERT)
+
+Kali'de IPv6 adresi varsa (`ip -6 addr show`):
+
+```bash
+ping -6 -f <WIN_IPV6>
+```
+
+Beklenen: `[ALERT] ICMP_FLOOD: ... ping (esik asildi, code=0)`
+
+> Kural IPv4 Echo Request (tip 8) ve ICMPv6 Echo Request (tip 128) sayar.
+> IPv6 Neighbor Discovery paketleri flood sayılmaz.
+
+### 2.6 ARP sahteleme (ARP_SPOOF, WARN)
+
+> Yalnızca kendi test ağınızda. Kurban ve gateway yer tutucularını doldurun.
+
+```bash
+sudo arpspoof -i eth0 -t <WIN_IP> <GATEWAY_IP>
+```
+
+Beklenen: `[WARN] ARP_SPOOF: <WIN_IP> adresi birden fazla MAC ile goruldu ...`
+
+> Aynı IP 60 saniye içinde farklı MAC ile görülürse alarm üretilir. ARP L2
+> katmanında olduğu için IPS bu alarmda firewall engeli uygulamaz; alarm
+> yalnızca loglanır.
+
 ## 3. Beklenen özet
 
 | Test | Kural | Seviye | Dry-run engel |
@@ -104,6 +134,8 @@ Beklenen: `[ALERT] ZARARLI_PORT: Metasploit varsayilan port (port 4444)`
 | `nmap -sS -p 1-100` | `PORT_SCAN` | WARN | Yok (varsayılan eşik `alert`) |
 | `hping3 --flood -S` | `SYN_FLOOD` | ALERT | Var |
 | `hping3 --flood --icmp` | `ICMP_FLOOD` | ALERT | Var |
+| `ping -6 -f` | `ICMP_FLOOD` | ALERT | Var |
+| `arpspoof` | `ARP_SPOOF` | WARN | Yok (L2 alarmı) |
 | `nc -vz ... 4444` | `ZARARLI_PORT` | ALERT | Var |
 
 `PORT_SCAN` alarmının da engellenmesini istiyorsan:
@@ -135,19 +167,21 @@ min_block_severity = "warn"
 
 3. Kali'den SYN flood üret (2.2).
 
-4. Kuralın yazıldığını doğrula:
+4. Kuralların yazıldığını doğrula (her IP için iki kural: `in` + `out`):
 
    ```powershell
    netsh advfirewall firewall show rule name=IDS_BLOCK_<KALI_IP>
+   netsh advfirewall firewall show rule name=IDS_BLOCK_<KALI_IP>_out
    ```
 
-5. Kali'den aynı hedefe erişimin engellendiğini doğrula.
+5. Kali'den aynı hedefe erişimin engellendiğini doğrula (gelen ve giden yön).
 
-6. Test sonunda kuralı temizle (uygulama kapanışta `unblock_all` çağırır;
+6. Test sonunda kuralları temizle (uygulama kapanışta `unblock_all` çağırır;
    yine de kontrol et):
 
    ```powershell
    netsh advfirewall firewall delete rule name=IDS_BLOCK_<KALI_IP>
+   netsh advfirewall firewall delete rule name=IDS_BLOCK_<KALI_IP>_out
    ```
 
 > Uygulama çökerse `IDS_BLOCK_*` kuralları kalabilir. Tümünü listelemek için:
@@ -166,7 +200,9 @@ min_block_severity = "warn"
 ## 6. Güvenlik notları
 
 - Kaynak IP sahteleme (spoofing) mümkündür; engel tek başına yeterli savunma değildir.
+- ARP sahtelemesi yalnızca tespit edilir (`ARP_SPOOF`, WARN) ve loglanır; IPS
+  IP tabanlı firewall kuralıyla L2 saldırısını engelleyemez.
 - `gateway`, `local_ips`, `dns_servers` asla engellenmez; test öncesi kendi
-  ağınıza göre güncelleyin.
+  ağınıza göre güncelleyin (IPv4/IPv6 tam IP veya CIDR yazılabilir).
 - `max_blocked_ips` varsayılanı 10000'dir; gerçek `--enforce` testinde düşük
-  tutun (ör. 100), aksi halde çok sayıda `netsh` kuralı sistemi yavaşlatır.
+  tutun (ör. 100), aksi halde her IP için iki `netsh` kuralı sistemi yavaşlatır.
