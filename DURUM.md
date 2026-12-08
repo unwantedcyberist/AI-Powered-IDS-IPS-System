@@ -27,7 +27,8 @@
 - **CLI**: `--version`, `--check-config`, `--filter <bpf>`, arayüzü indeks veya isimle seçme; yardım metni güncel.
 - **Gözlemlenebilirlik**: Çözülemeyen paket sayacı, `pcap istatistik` (alınan/düşen) satırı, 10 MB üzerinde zaman damgalı log rotation.
 - **Dokümantasyon**: `README.md` (kurulum, kullanım, config referansı, sınırlar) ve `docs/kali-test.md` (Kali dry-run + `--enforce` testi, yer tutuculu).
-- **Testler**: 93 birim testi + `--test` Test 1-15 geçiyor; `cargo check` ve `cargo clippy` uyarısız.
+- **Testler**: 99 birim testi + `--test` Test 1-16 geçiyor; `cargo check` ve `cargo clippy` uyarısız.
+- **Yeni eklenenler**: `logs.rs` log retention (en fazla 5 eski dosya), `rules.rs` IPv6 RA/Redirect (`ND_RA_SPOOF`, `ND_REDIRECT_SPOOF`) ve TTL spoofing (`IP_SPOOF`), `firewall.rs` `AsyncFirewall` arka plan işleyicisi.
 
 ## Bilinen riskler / sıradaki
 - Gerçek `--enforce` denemesi henüz yapılmadı; `NetshFirewall` yönetici ister ve test ağında denenmeli.
