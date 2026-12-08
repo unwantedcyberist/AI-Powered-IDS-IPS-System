@@ -213,7 +213,10 @@ fn build_firewall(cfg: &config::IdsConfig, enforce: bool) -> Box<dyn firewall::F
         "--enforce aktif: gercek Windows Firewall kurallari yazilacak (IDS_BLOCK_*). \
          Durdurmak icin Ctrl+C.",
     );
-    Box::new(firewall::NetshFirewall::new())
+    Box::new(firewall::AsyncFirewall::new(
+        Box::new(firewall::NetshFirewall::new()),
+        256,
+    ))
 }
 
 /// `--check-config`: dosyayi oku, dogrula ve uyarilari yaz.

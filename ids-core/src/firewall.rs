@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
 
 use crate::logs;
 
@@ -56,7 +58,7 @@ fn parse_stale_rule_names(output: &str) -> Vec<String> {
 }
 
 /// Engel katmani soyutlamasi. Gercek uygulama (netsh) ve dry-run ayni arayuzu kullanir.
-pub trait Firewall: fmt::Debug {
+pub trait Firewall: fmt::Debug + Send {
     /// IP'yi iki yonde de engelle. Ayni IP icin tekrar cagrilmasi guvenli olmalidir.
     fn block(&mut self, ip: IpAddr, reason: &str) -> Result<(), String>;
     /// Tek IP'nin iki yondeki engelini kaldir.
@@ -268,6 +270,122 @@ impl Firewall for NetshFirewall {
     }
 }
 
+enum FwCommand {
+    Block(IpAddr, String),
+    Unblock(IpAddr),
+    UnblockAll(mpsc::Sender<Result<(), String>>),
+    CleanupStale(mpsc::Sender<Result<usize, String>>),
+    Shutdown,
+}
+
+/// Paket yakalama dongusunu `netsh` gecikmelerinden izole eden arka plan isleyicisi.
+pub struct AsyncFirewall {
+    tx: Option<mpsc::SyncSender<FwCommand>>,
+    handle: Option<thread::JoinHandle<()>>,
+    real: bool,
+}
+
+impl fmt::Debug for AsyncFirewall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncFirewall")
+            .field("real", &self.real)
+            .finish()
+    }
+}
+
+impl AsyncFirewall {
+    pub fn new(mut inner: Box<dyn Firewall>, queue_cap: usize) -> Self {
+        let real = inner.is_real();
+        let (tx, rx) = mpsc::sync_channel::<FwCommand>(queue_cap.max(1));
+        let handle = thread::spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    FwCommand::Block(ip, reason) => {
+                        if let Err(e) = inner.block(ip, &reason) {
+                            logs::warn(&format!("Firewall arka plan engelleme hatasi ({}): {}", ip, e));
+                        }
+                    }
+                    FwCommand::Unblock(ip) => {
+                        if let Err(e) = inner.unblock(ip) {
+                            logs::warn(&format!("Firewall arka plan kaldirma hatasi ({}): {}", ip, e));
+                        }
+                    }
+                    FwCommand::UnblockAll(reply) => {
+                        let _ = reply.send(inner.unblock_all());
+                    }
+                    FwCommand::CleanupStale(reply) => {
+                        let _ = reply.send(inner.cleanup_stale());
+                    }
+                    FwCommand::Shutdown => break,
+                }
+            }
+        });
+
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            real,
+        }
+    }
+}
+
+impl Firewall for AsyncFirewall {
+    fn block(&mut self, ip: IpAddr, reason: &str) -> Result<(), String> {
+        let Some(tx) = &self.tx else {
+            return Err("Firewall worker kapatilmis".to_string());
+        };
+        tx.try_send(FwCommand::Block(ip, reason.to_string()))
+            .map_err(|e| format!("Firewall kuyrugu dolu/kapali: {}", e))
+    }
+
+    fn unblock(&mut self, ip: IpAddr) -> Result<(), String> {
+        let Some(tx) = &self.tx else {
+            return Err("Firewall worker kapatilmis".to_string());
+        };
+        tx.try_send(FwCommand::Unblock(ip))
+            .map_err(|e| format!("Firewall kuyrugu dolu/kapali: {}", e))
+    }
+
+    fn unblock_all(&mut self) -> Result<(), String> {
+        let Some(tx) = &self.tx else {
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(FwCommand::UnblockAll(reply_tx))
+            .map_err(|e| format!("Firewall worker iletisim hatasi: {}", e))?;
+        reply_rx
+            .recv()
+            .map_err(|e| format!("Firewall yanit hatasi: {}", e))?
+    }
+
+    fn cleanup_stale(&mut self) -> Result<usize, String> {
+        let Some(tx) = &self.tx else {
+            return Ok(0);
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(FwCommand::CleanupStale(reply_tx))
+            .map_err(|e| format!("Firewall worker iletisim hatasi: {}", e))?;
+        reply_rx
+            .recv()
+            .map_err(|e| format!("Firewall yanit hatasi: {}", e))?
+    }
+
+    fn is_real(&self) -> bool {
+        self.real
+    }
+}
+
+impl Drop for AsyncFirewall {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(FwCommand::Shutdown);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +498,15 @@ Rule Name:                            BenimKuralim
         let fw = NetshFirewall::new();
         assert!(fw.is_real());
         assert_eq!(fw.active_count(), 0);
+    }
+
+    #[test]
+    fn test_async_firewall_executes_commands_and_shuts_down() {
+        let mut fw = AsyncFirewall::new(Box::new(DryRunFirewall), 16);
+        assert!(!fw.is_real());
+        assert!(fw.block(ip4(203, 0, 113, 10), "ASYNC_TEST").is_ok());
+        assert!(fw.unblock(ip4(203, 0, 113, 10)).is_ok());
+        assert_eq!(fw.cleanup_stale().expect("async cleanup"), 0);
+        assert!(fw.unblock_all().is_ok());
     }
 }
