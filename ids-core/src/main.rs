@@ -280,6 +280,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_code: None,
         arp: None,
         nd: None,
+        ttl: None,
         payload_len: 128,
     };
     check_and_log(&mut engine, &normal);
@@ -297,6 +298,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_code: None,
         arp: None,
         nd: None,
+        ttl: None,
         payload_len: 64,
     };
     check_and_log(&mut engine, &evil);
@@ -331,6 +333,7 @@ fn run_tests(cfg_path: &std::path::Path) {
             icmp_code: None,
             arp: None,
             nd: None,
+            ttl: None,
             payload_len: 0,
         };
         if check_and_log(&mut engine, &scan_pkt) {
@@ -360,6 +363,7 @@ fn run_tests(cfg_path: &std::path::Path) {
             payload_len: 64,
             arp: None,
             nd: None,
+            ttl: None,
         };
         if check_and_log(&mut engine, &icmp_pkt) {
             flood_alarm_triggered = true;
@@ -391,6 +395,7 @@ fn run_tests(cfg_path: &std::path::Path) {
             icmp_code: None,
             arp: None,
             nd: None,
+            ttl: None,
             payload_len: 0,
         };
         if check_and_log(&mut syn_engine, &syn_pkt) {
@@ -417,6 +422,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_code: None,
         arp: None,
         nd: None,
+        ttl: None,
         payload_len: 0,
     };
     let custom_ip = ip4(192, 168, 1, 222);
@@ -432,6 +438,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_code: None,
         arp: None,
         nd: None,
+        ttl: None,
         payload_len: 0,
     };
     let dns_alarm = check_and_log(&mut wl_engine, &dns_pkt);
@@ -458,6 +465,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_code: None,
         arp: None,
         nd: None,
+        ttl: None,
         payload_len: 0,
     };
     if check_and_log(&mut cfg_engine, &cfg_test_pkt) {
@@ -486,6 +494,7 @@ fn run_tests(cfg_path: &std::path::Path) {
             icmp_code: None,
             arp: None,
             nd: None,
+            ttl: None,
             payload_len: 0,
         };
 
@@ -586,6 +595,7 @@ fn run_tests(cfg_path: &std::path::Path) {
         icmp_code: None,
         arp: None,
         nd: None,
+        ttl: None,
         payload_len: 0,
     };
     let outside_pkt = parser::Packet {
@@ -622,6 +632,7 @@ fn run_tests(cfg_path: &std::path::Path) {
             icmp_code: None,
             arp: None,
             nd: None,
+            ttl: None,
             payload_len: 0,
         };
         match sev_engine.evaluate(&sev_pkt) {
@@ -761,6 +772,57 @@ fn run_tests(cfg_path: &std::path::Path) {
         logs::warn(&format!(
             ">> Test 15 Sonucu: Test basarisiz (nd={}, rate_limit={})",
             nd_ok, rate_ok
+        ));
+    }
+
+    // Test 16: IPv6 RA sahteleme ve TTL spoofing kontrolu
+    logs::info("--- Test 16: IPv6 RA sahteleme ve TTL spoofing ---");
+    let mut ttl_engine = rules::RuleEngine::new();
+    let mut ttl_p1 = normal.clone();
+    ttl_p1.src_ip = ip4(10, 0, 0, 77);
+    ttl_p1.ttl = Some(64);
+    let mut ttl_p2 = ttl_p1.clone();
+    ttl_p2.ttl = Some(128);
+    let ttl_ok = ttl_engine.evaluate(&ttl_p1) == rules::EvaluationResult::Clean
+        && matches!(
+            ttl_engine.evaluate(&ttl_p2),
+            rules::EvaluationResult::Alarm(m) if m.rule_name.contains("IP_SPOOF")
+        );
+
+    let ra1 = parser::Packet {
+        src_ip: std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+        dst_ip: std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)),
+        protocol: parser::Protocol::ICMPv6,
+        src_port: None,
+        dst_port: None,
+        tcp_flags: None,
+        icmp_type: Some(134),
+        icmp_code: Some(0),
+        payload_len: 16,
+        arp: None,
+        nd: Some(parser::NdInfo {
+            icmp_type: 134,
+            target_ip: None,
+            sender_mac: Some(parser::MacAddr([0xaa; 6])),
+            target_mac: None,
+            flags: 0,
+        }),
+        ttl: Some(255),
+    };
+    let mut ra2 = ra1.clone();
+    ra2.src_ip = std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+    let ra_ok = ttl_engine.evaluate(&ra1) == rules::EvaluationResult::Clean
+        && matches!(
+            ttl_engine.evaluate(&ra2),
+            rules::EvaluationResult::Alarm(m) if m.rule_name.contains("ND_RA_SPOOF")
+        );
+
+    if ttl_ok && ra_ok {
+        logs::alert(">> Test 16 Sonucu: IPv6 ND_RA_SPOOF ve TTL spoofing basarili.");
+    } else {
+        logs::warn(&format!(
+            ">> Test 16 Sonucu: Test basarisiz (ttl={}, ra={})",
+            ttl_ok, ra_ok
         ));
     }
 

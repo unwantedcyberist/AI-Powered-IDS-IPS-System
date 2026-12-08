@@ -251,6 +251,7 @@ mod tests {
             payload_len: 0,
             arp: None,
             nd: None,
+            ttl: None,
         }
     }
 

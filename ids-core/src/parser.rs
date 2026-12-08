@@ -92,6 +92,8 @@ pub struct Packet {
     pub arp: Option<ArpInfo>,
     /// Yalnizca `Protocol::ICMPv6` ve ND tipleri icin dolu.
     pub nd: Option<NdInfo>,
+    /// IPv4 TTL veya IPv6 Hop Limit (ARP icin None).
+    pub ttl: Option<u8>,
 }
 
 impl fmt::Display for Packet {
@@ -235,6 +237,7 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
         return Err(ParseError::TooShort("Gecersiz IPv4 IHL"));
     }
 
+    let ttl = data[8];
     let protocol_num = data[9];
     let protocol = match protocol_num {
         1 => Protocol::ICMP,
@@ -271,6 +274,7 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
                 payload_len: data[ihl..ip_end].len(),
                 arp: None,
                 nd: None,
+                ttl: Some(ttl),
             });
         }
 
@@ -282,6 +286,7 @@ fn parse_ipv4(data: &[u8]) -> Result<Packet, ParseError> {
         src_ip.into(),
         dst_ip.into(),
         protocol,
+        Some(ttl),
         transport_data,
     ))
 }
@@ -300,6 +305,7 @@ fn parse_ipv6(data: &[u8]) -> Result<Packet, ParseError> {
 
     let payload_len = u16::from_be_bytes([data[4], data[5]]) as usize;
     let mut next_header = data[6];
+    let hop_limit = data[7];
 
     let mut src_bytes = [0u8; 16];
     src_bytes.copy_from_slice(&data[8..24]);
@@ -394,6 +400,7 @@ fn parse_ipv6(data: &[u8]) -> Result<Packet, ParseError> {
             payload_len: transport_data.len(),
             arp: None,
             nd: None,
+            ttl: Some(hop_limit),
         });
     }
 
@@ -401,6 +408,7 @@ fn parse_ipv6(data: &[u8]) -> Result<Packet, ParseError> {
         src_ip.into(),
         dst_ip.into(),
         protocol,
+        Some(hop_limit),
         transport_data,
     ))
 }
@@ -410,6 +418,7 @@ fn build_transport_packet(
     src_ip: IpAddr,
     dst_ip: IpAddr,
     protocol: Protocol,
+    ttl: Option<u8>,
     transport_data: &[u8],
 ) -> Packet {
     let (src_port, dst_port) = match protocol {
@@ -462,6 +471,7 @@ fn build_transport_packet(
         payload_len,
         arp: None,
         nd,
+        ttl,
     }
 }
 
@@ -512,6 +522,7 @@ fn parse_arp(data: &[u8]) -> Result<Packet, ParseError> {
             operation,
         }),
         nd: None,
+        ttl: None,
     })
 }
 
@@ -772,6 +783,7 @@ mod tests {
             payload_len: 32,
             arp: None,
             nd: None,
+            ttl: Some(64),
         };
         let display = format!("{}", pkt);
         assert!(display.contains("192.168.1.1"));

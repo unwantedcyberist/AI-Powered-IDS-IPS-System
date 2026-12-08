@@ -387,6 +387,65 @@ impl RaTracker {
     }
 }
 
+// ───────── TTL Tabanlı IP Sahteleme Takipçisi ─────────
+/// Ayni kaynak IP icin kisa pencerede buyuk TTL/HopLimit degisimini tespit eder.
+#[derive(Debug)]
+struct TtlTracker {
+    /// IP → (min_ttl, max_ttl, son_gorulme)
+    seen: HashMap<IpAddr, (u8, u8, Instant)>,
+    window: Duration,
+    min_delta: u8,
+    max_entries: usize,
+}
+
+impl TtlTracker {
+    fn new(window_secs: u64, min_delta: u8) -> Self {
+        Self {
+            seen: HashMap::new(),
+            window: Duration::from_secs(window_secs),
+            min_delta,
+            max_entries: MAX_TRACKED_ENTRIES,
+        }
+    }
+
+    fn record(&mut self, ip: IpAddr, ttl: u8) -> Option<(u8, u8)> {
+        if ttl == 0 || ip.is_unspecified() || ip.is_loopback() {
+            return None;
+        }
+        if !self.seen.contains_key(&ip) && self.seen.len() >= self.max_entries {
+            return None;
+        }
+
+        let now = Instant::now();
+        let entry = self
+            .seen
+            .entry(ip)
+            .and_modify(|(min_t, max_t, ts)| {
+                if now.duration_since(*ts) >= self.window {
+                    *min_t = ttl;
+                    *max_t = ttl;
+                } else {
+                    *min_t = (*min_t).min(ttl);
+                    *max_t = (*max_t).max(ttl);
+                }
+                *ts = now;
+            })
+            .or_insert((ttl, ttl, now));
+
+        if entry.1.saturating_sub(entry.0) >= self.min_delta {
+            Some((entry.0, entry.1))
+        } else {
+            None
+        }
+    }
+
+    fn cleanup(&mut self, now: Instant) {
+        let window = self.window;
+        self.seen
+            .retain(|_, (_, _, ts)| now.duration_since(*ts) < window);
+    }
+}
+
 // ───────── Kural Motoru ─────────
 #[derive(Debug)]
 pub struct RuleEngine {
@@ -396,6 +455,7 @@ pub struct RuleEngine {
     arp_tracker: ArpTracker,
     nd_tracker: NdTracker,
     ra_tracker: RaTracker,
+    ttl_tracker: TtlTracker,
     cooldowns: HashMap<(IpAddr, String), Instant>,
     whitelist: IpMatcher,
     dangerous_ports: Vec<(u16, String, Severity)>,
@@ -440,6 +500,7 @@ impl RuleEngine {
             arp_tracker: ArpTracker::new(60),
             nd_tracker: NdTracker::new(60),
             ra_tracker: RaTracker::new(60),
+            ttl_tracker: TtlTracker::new(60, 10),
             cooldowns: HashMap::new(),
             whitelist: config.parse_whitelist(),
             dangerous_ports: config
@@ -521,6 +582,7 @@ impl RuleEngine {
         self.arp_tracker.cleanup(now);
         self.nd_tracker.cleanup(now);
         self.ra_tracker.cleanup(now);
+        self.ttl_tracker.cleanup(now);
         let cooldown_dur = self.cooldown_duration;
         self.cooldowns.retain(|_, last_time| {
             now.duration_since(*last_time) < cooldown_dur
@@ -560,8 +622,9 @@ impl RuleEngine {
                 .to_string();
             (key, m)
         });
+        let ttl = self.check_ttl_spoof(packet).map(|m| ("IP_SPOOF".to_string(), m));
 
-        let matches: Vec<(String, RuleMatch)> = [dangerous, syn, scan, icmp, arp, nd]
+        let matches: Vec<(String, RuleMatch)> = [dangerous, syn, scan, icmp, arp, nd, ttl]
             .into_iter()
             .flatten()
             .collect();
@@ -779,6 +842,20 @@ impl RuleEngine {
         }
         None
     }
+
+    // ─── Kural 7: TTL Tabanlı IP Sahteleme ───
+    fn check_ttl_spoof(&mut self, packet: &Packet) -> Option<RuleMatch> {
+        let ttl = packet.ttl?;
+        let (min_ttl, max_ttl) = self.ttl_tracker.record(packet.src_ip, ttl)?;
+        Some(RuleMatch {
+            rule_name: format!(
+                "IP_SPOOF: {} icin supheli TTL degisimi (min={}, max={})",
+                packet.src_ip, min_ttl, max_ttl
+            ),
+            severity: Severity::Warn,
+            packet: packet.clone(),
+        })
+    }
 }
 
 // ───────── Birim Testleri ─────────
@@ -802,6 +879,7 @@ mod tests {
             payload_len: 0,
             arp: None,
             nd: None,
+            ttl: None,
         }
     }
 
@@ -818,6 +896,7 @@ mod tests {
             payload_len: 0,
             arp: None,
             nd: None,
+            ttl: None,
         }
     }
 
@@ -848,6 +927,7 @@ mod tests {
             payload_len: 64,
             arp: None,
             nd: None,
+            ttl: None,
         }
     }
 
@@ -1035,6 +1115,7 @@ mod tests {
             payload_len: 0,
             arp: None,
             nd: None,
+            ttl: None,
         }
     }
 
@@ -1051,6 +1132,7 @@ mod tests {
             payload_len: 0,
             arp: None,
             nd: None,
+            ttl: None,
         }
     }
 
@@ -1273,6 +1355,7 @@ mod tests {
                 operation: 2,
             }),
             nd: None,
+            ttl: None,
         }
     }
 
@@ -1352,6 +1435,7 @@ mod tests {
                 target_mac: Some(MacAddr(mac)),
                 flags: 0x60,
             }),
+            ttl: None,
         };
 
         assert_eq!(engine.evaluate(&make_na([0x11; 6])), EvaluationResult::Clean);
@@ -1404,6 +1488,7 @@ mod tests {
                 target_mac: None,
                 flags: 0,
             }),
+            ttl: None,
         };
 
         assert_eq!(engine.evaluate(&make_ra(1, [0xaa; 6])), EvaluationResult::Clean);
@@ -1438,6 +1523,7 @@ mod tests {
                 target_mac: Some(MacAddr(mac)),
                 flags: 0,
             }),
+            ttl: None,
         };
 
         assert_eq!(engine.evaluate(&make_redir([0x11; 6])), EvaluationResult::Clean);
@@ -1447,5 +1533,34 @@ mod tests {
             assert!(m.rule_name.contains("ND_REDIRECT_SPOOF"));
             assert_eq!(m.severity, Severity::Warn);
         }
+    }
+
+    #[test]
+    fn test_ttl_spoof_detected_on_large_delta() {
+        let mut engine = RuleEngine::new();
+        let mut pkt1 = make_tcp_packet([10, 0, 0, 50], 80);
+        pkt1.ttl = Some(64);
+        let mut pkt2 = make_tcp_packet([10, 0, 0, 50], 80);
+        pkt2.ttl = Some(128);
+
+        assert_eq!(engine.evaluate(&pkt1), EvaluationResult::Clean);
+        let res = engine.evaluate(&pkt2);
+        assert!(res.is_alarm());
+        if let EvaluationResult::Alarm(m) = res {
+            assert!(m.rule_name.contains("IP_SPOOF"));
+            assert_eq!(m.severity, Severity::Warn);
+        }
+    }
+
+    #[test]
+    fn test_ttl_small_jitter_ignored() {
+        let mut engine = RuleEngine::new();
+        let mut pkt1 = make_tcp_packet([10, 0, 0, 51], 80);
+        pkt1.ttl = Some(64);
+        let mut pkt2 = make_tcp_packet([10, 0, 0, 51], 80);
+        pkt2.ttl = Some(62);
+
+        assert_eq!(engine.evaluate(&pkt1), EvaluationResult::Clean);
+        assert_eq!(engine.evaluate(&pkt2), EvaluationResult::Clean);
     }
 }
