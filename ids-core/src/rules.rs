@@ -351,6 +351,42 @@ impl NdTracker {
     }
 }
 
+/// IPv6 Router Advertisement (RA) gonderen router IP'lerini takip eder.
+/// Kisa pencerede birden fazla router RA yayinlarsa sahte router uyarisi uretir.
+#[derive(Debug)]
+struct RaTracker {
+    routers: HashMap<IpAddr, Instant>,
+    window: Duration,
+    max_entries: usize,
+}
+
+impl RaTracker {
+    fn new(window_secs: u64) -> Self {
+        Self {
+            routers: HashMap::new(),
+            window: Duration::from_secs(window_secs),
+            max_entries: MAX_TRACKED_ENTRIES,
+        }
+    }
+
+    /// Router IP'sini kaydet. Pencerede 1'den fazla farkli router varsa true don.
+    fn record(&mut self, router_ip: IpAddr) -> bool {
+        if !self.routers.contains_key(&router_ip) && self.routers.len() >= self.max_entries {
+            return false;
+        }
+        let now = Instant::now();
+        let window = self.window;
+        self.routers.retain(|_, t| now.duration_since(*t) < window);
+        self.routers.insert(router_ip, now);
+        self.routers.len() > 1
+    }
+
+    fn cleanup(&mut self, now: Instant) {
+        let window = self.window;
+        self.routers.retain(|_, t| now.duration_since(*t) < window);
+    }
+}
+
 // ───────── Kural Motoru ─────────
 #[derive(Debug)]
 pub struct RuleEngine {
@@ -359,6 +395,7 @@ pub struct RuleEngine {
     port_scan_tracker: PortScanTracker,
     arp_tracker: ArpTracker,
     nd_tracker: NdTracker,
+    ra_tracker: RaTracker,
     cooldowns: HashMap<(IpAddr, String), Instant>,
     whitelist: IpMatcher,
     dangerous_ports: Vec<(u16, String, Severity)>,
@@ -402,6 +439,7 @@ impl RuleEngine {
             ),
             arp_tracker: ArpTracker::new(60),
             nd_tracker: NdTracker::new(60),
+            ra_tracker: RaTracker::new(60),
             cooldowns: HashMap::new(),
             whitelist: config.parse_whitelist(),
             dangerous_ports: config
@@ -482,6 +520,7 @@ impl RuleEngine {
         self.port_scan_tracker.cleanup(now);
         self.arp_tracker.cleanup(now);
         self.nd_tracker.cleanup(now);
+        self.ra_tracker.cleanup(now);
         let cooldown_dur = self.cooldown_duration;
         self.cooldowns.retain(|_, last_time| {
             now.duration_since(*last_time) < cooldown_dur
@@ -512,7 +551,15 @@ impl RuleEngine {
         let scan = self.check_port_scan(packet).map(|m| ("PORT_SCAN".to_string(), m));
         let icmp = self.check_icmp_flood(packet).map(|m| ("ICMP_FLOOD".to_string(), m));
         let arp = self.check_arp_spoof(packet).map(|m| ("ARP_SPOOF".to_string(), m));
-        let nd = self.check_nd_spoof(packet).map(|m| ("ND_SPOOF".to_string(), m));
+        let nd = self.check_nd_spoof(packet).map(|m| {
+            let key = m
+                .rule_name
+                .split(':')
+                .next()
+                .unwrap_or("ND_SPOOF")
+                .to_string();
+            (key, m)
+        });
 
         let matches: Vec<(String, RuleMatch)> = [dangerous, syn, scan, icmp, arp, nd]
             .into_iter()
@@ -673,23 +720,49 @@ impl RuleEngine {
         None
     }
 
-    // ─── Kural 6: IPv6 ND Sahteleme (Spoofing) ───
+    // ─── Kural 6: IPv6 ND Sahteleme (NS/NA/RA/Redirect) ───
     fn check_nd_spoof(&mut self, packet: &Packet) -> Option<RuleMatch> {
         let nd = packet.nd?;
         if packet.protocol != Protocol::ICMPv6 {
             return None;
         }
 
-        let (tracked_ip, mac) = match nd.icmp_type {
+        // Router Advertisement (134): birden fazla router IP veya ayni router icin farkli MAC
+        if nd.icmp_type == 134 && !packet.src_ip.is_unspecified() {
+            let rogue_router = self.ra_tracker.record(packet.src_ip);
+            let mac_spoof = self.nd_tracker.record(packet.src_ip, nd.sender_mac);
+            if rogue_router || mac_spoof {
+                return Some(RuleMatch {
+                    rule_name: format!(
+                        "ND_RA_SPOOF: Supheli IPv6 Router Advertisement (kaynak {})",
+                        packet.src_ip
+                    ),
+                    severity: Severity::Warn,
+                    packet: packet.clone(),
+                });
+            }
+            return None;
+        }
+
+        let (label, tracked_ip, mac) = match nd.icmp_type {
             // Neighbor Solicitation: kaynak IP -> sender_mac
-            135 if !packet.src_ip.is_unspecified() => (packet.src_ip, nd.sender_mac?),
+            135 if !packet.src_ip.is_unspecified() => ("ND_SPOOF", packet.src_ip, nd.sender_mac?),
             // Neighbor Advertisement: target_ip -> target_mac
             136 => {
                 let target_ip = IpAddr::V6(nd.target_ip?);
                 if target_ip.is_unspecified() {
                     return None;
                 }
-                (target_ip, nd.target_mac?)
+                ("ND_SPOOF", target_ip, nd.target_mac?)
+            }
+            // Redirect (137): target_ip -> target_mac (veya sender_mac)
+            137 => {
+                let target_ip = IpAddr::V6(nd.target_ip?);
+                if target_ip.is_unspecified() {
+                    return None;
+                }
+                let mac = nd.target_mac.or(nd.sender_mac)?;
+                ("ND_REDIRECT_SPOOF", target_ip, mac)
             }
             _ => return None,
         };
@@ -697,8 +770,8 @@ impl RuleEngine {
         if self.nd_tracker.record(tracked_ip, Some(mac)) {
             return Some(RuleMatch {
                 rule_name: format!(
-                    "ND_SPOOF: {} adresi birden fazla MAC ile goruldu (son MAC {})",
-                    tracked_ip, mac
+                    "{}: {} adresi birden fazla MAC ile goruldu (son MAC {})",
+                    label, tracked_ip, mac
                 ),
                 severity: Severity::Warn,
                 packet: packet.clone(),
@@ -1307,5 +1380,72 @@ mod tests {
         assert_eq!(engine.evaluate(&evil2), EvaluationResult::Suppressed);
         // Temiz paketler rate limit nedeniyle bastirilmamali
         assert_eq!(engine.evaluate(&clean), EvaluationResult::Clean);
+    }
+
+    #[test]
+    fn test_nd_ra_rogue_router_detected() {
+        use std::net::Ipv6Addr;
+        let mut engine = RuleEngine::new();
+        let make_ra = |last_octet: u16, mac: [u8; 6]| Packet {
+            src_ip: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, last_octet)),
+            dst_ip: IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)),
+            protocol: Protocol::ICMPv6,
+            src_port: None,
+            dst_port: None,
+            tcp_flags: None,
+            icmp_type: Some(134),
+            icmp_code: Some(0),
+            payload_len: 16,
+            arp: None,
+            nd: Some(crate::parser::NdInfo {
+                icmp_type: 134,
+                target_ip: None,
+                sender_mac: Some(MacAddr(mac)),
+                target_mac: None,
+                flags: 0,
+            }),
+        };
+
+        assert_eq!(engine.evaluate(&make_ra(1, [0xaa; 6])), EvaluationResult::Clean);
+        let res = engine.evaluate(&make_ra(2, [0xbb; 6]));
+        assert!(res.is_alarm());
+        if let EvaluationResult::Alarm(m) = res {
+            assert!(m.rule_name.contains("ND_RA_SPOOF"));
+            assert_eq!(m.severity, Severity::Warn);
+        }
+    }
+
+    #[test]
+    fn test_nd_redirect_spoof_detected() {
+        use std::net::Ipv6Addr;
+        let mut engine = RuleEngine::new();
+        let target_v6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 55);
+        let make_redir = |mac: [u8; 6]| Packet {
+            src_ip: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            dst_ip: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
+            protocol: Protocol::ICMPv6,
+            src_port: None,
+            dst_port: None,
+            tcp_flags: None,
+            icmp_type: Some(137),
+            icmp_code: Some(0),
+            payload_len: 40,
+            arp: None,
+            nd: Some(crate::parser::NdInfo {
+                icmp_type: 137,
+                target_ip: Some(target_v6),
+                sender_mac: None,
+                target_mac: Some(MacAddr(mac)),
+                flags: 0,
+            }),
+        };
+
+        assert_eq!(engine.evaluate(&make_redir([0x11; 6])), EvaluationResult::Clean);
+        let res = engine.evaluate(&make_redir([0x22; 6]));
+        assert!(res.is_alarm());
+        if let EvaluationResult::Alarm(m) = res {
+            assert!(m.rule_name.contains("ND_REDIRECT_SPOOF"));
+            assert_eq!(m.severity, Severity::Warn);
+        }
     }
 }
