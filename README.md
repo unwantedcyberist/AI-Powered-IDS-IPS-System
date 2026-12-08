@@ -9,9 +9,10 @@ IDS/IPS. Varsayılan olarak **dry-run** çalışır: hiçbir firewall kuralı ya
 - Ethernet, 802.1Q/QinQ VLAN, loopback ve ham IPv4/IPv6 paket çözümleme
 - IPv6 uzantı başlıkları (hop-by-hop, routing, fragment, dest-options, AH)
 - ICMPv6 Echo Request (tip 128) flood tespiti
-- ARP çözümleme ve ARP sahteleme (aynı IP, farklı MAC) tespiti
+- ARP ve IPv6 ND (NS/NA) çözümleme ile sahteleme (`ARP_SPOOF`, `ND_SPOOF`) tespiti
 - IPv4/IPv6 fragment farkındalığı (ilk olmayan fragmentlerde port okunmaz)
-- Kurallar: zararlı port, port tarama, ICMP/ICMPv6 flood, SYN flood, ARP spoof
+- Kurallar: zararlı port, port tarama, ICMP/ICMPv6 flood, SYN flood, ARP/ND spoof
+- Alarm hız sınırı (`alarm_rate_limit`) ve yapılandırılabilir log yolu (`log_path`)
 - Port bazlı önem seviyesi (`alert` / `warn` / `info`)
 - IPv4/IPv6 tam IP ve CIDR beyaz liste; yerel IP, gateway ve DNS koruması
 - Cooldown ile alarm tekrarını bastırma
