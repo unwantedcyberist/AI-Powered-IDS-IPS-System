@@ -186,20 +186,27 @@ impl NetshFirewall {
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
-}
 
-impl Firewall for NetshFirewall {
-    fn block(&mut self, ip: IpAddr, reason: &str) -> Result<(), String> {
+    fn block_with<F>(&mut self, ip: IpAddr, reason: &str, mut runner: F) -> Result<(), String>
+    where
+        F: FnMut(&[String]) -> Result<(), String>,
+    {
         if self.active.contains(&ip) {
             return Ok(());
         }
 
         // Gelen kural
-        Self::run(&Self::add_args(ip))?;
+        runner(&Self::add_args(ip))?;
 
         // Giden kural; basarisiz olursa gelen kurali geri al.
-        if let Err(e) = Self::run(&Self::add_args_out(ip)) {
-            let _ = Self::run(&Self::delete_args(ip));
+        if let Err(e) = runner(&Self::add_args_out(ip)) {
+            if let Err(rollback_err) = runner(&Self::delete_args(ip)) {
+                logs::warn(&format!(
+                    "Firewall rollback basarisiz (gelen kural silinemedi): {} - {}",
+                    rule_name(&ip),
+                    rollback_err
+                ));
+            }
             return Err(e);
         }
 
@@ -213,13 +220,27 @@ impl Firewall for NetshFirewall {
         Ok(())
     }
 
-    fn unblock(&mut self, ip: IpAddr) -> Result<(), String> {
+    fn unblock_with<F>(&mut self, ip: IpAddr, mut runner: F) -> Result<(), String>
+    where
+        F: FnMut(&[String]) -> Result<(), String>,
+    {
         if !self.active.contains(&ip) {
             return Ok(());
         }
 
-        Self::run(&Self::delete_args(ip))?;
-        Self::run(&Self::delete_args_out(ip))?;
+        let mut errors = Vec::new();
+        for args in [Self::delete_args(ip), Self::delete_args_out(ip)] {
+            if let Err(e) = runner(&args)
+                && !is_rule_not_found_error(&e)
+            {
+                errors.push(e);
+            }
+        }
+
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+
         self.active.remove(&ip);
         logs::info(&format!(
             "ENGEL KALDIRILDI (firewall, in+out): {} - kural={}",
@@ -227,6 +248,40 @@ impl Firewall for NetshFirewall {
             rule_name(&ip)
         ));
         Ok(())
+    }
+}
+
+fn is_rule_not_found_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    [
+        "no rules match",
+        "eşleşen kural yok",
+        "eslesen kural yok",
+        "kural yok",
+        "not found",
+        "bulunamadi",
+        "bulunamadı",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+/// Surecin yonetici (Administrator) yetkisiyle calisip calismadigini kontrol eder.
+pub fn is_admin() -> bool {
+    Command::new("net")
+        .arg("session")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+impl Firewall for NetshFirewall {
+    fn block(&mut self, ip: IpAddr, reason: &str) -> Result<(), String> {
+        self.block_with(ip, reason, Self::run)
+    }
+
+    fn unblock(&mut self, ip: IpAddr) -> Result<(), String> {
+        self.unblock_with(ip, Self::run)
     }
 
     fn unblock_all(&mut self) -> Result<(), String> {
@@ -508,5 +563,103 @@ Rule Name:                            BenimKuralim
         assert!(fw.unblock(ip4(203, 0, 113, 10)).is_ok());
         assert_eq!(fw.cleanup_stale().expect("async cleanup"), 0);
         assert!(fw.unblock_all().is_ok());
+    }
+
+    #[test]
+    fn test_unblock_tries_both_in_and_out_and_collects_errors() {
+        let mut fw = NetshFirewall::new();
+        let ip = ip4(203, 0, 113, 11);
+        fw.active.insert(ip);
+
+        let mut called = Vec::new();
+        let res = fw.unblock_with(ip, |args| {
+            let name = args.iter().find(|a| a.starts_with("name=")).unwrap().clone();
+            called.push(name.clone());
+            Err(format!("erisim engellendi: {}", name))
+        });
+
+        assert_eq!(
+            called,
+            vec![
+                "name=IDS_BLOCK_203.0.113.11".to_string(),
+                "name=IDS_BLOCK_203.0.113.11_out".to_string(),
+            ]
+        );
+        let err = res.expect_err("iki hata da toplanmali");
+        assert!(err.contains("IDS_BLOCK_203.0.113.11"));
+        assert!(err.contains("IDS_BLOCK_203.0.113.11_out"));
+        // Gercek hata varken active kaydi silinmemeli
+        assert_eq!(fw.active_count(), 1);
+    }
+
+    #[test]
+    fn test_unblock_ignores_rule_not_found_and_clears_active() {
+        let mut fw = NetshFirewall::new();
+        let ip = ip4(203, 0, 113, 12);
+        fw.active.insert(ip);
+
+        let res = fw.unblock_with(ip, |args| {
+            let name = args.iter().find(|a| a.starts_with("name=")).unwrap();
+            if name.ends_with("_out") {
+                Err("netsh basarisiz (kod Some(1)): Belirtilen olcutlerle eslesen kural yok.".to_string())
+            } else {
+                Err("netsh basarisiz (kod Some(1)): No rules match the specified criteria.".to_string())
+            }
+        });
+
+        assert!(res.is_ok());
+        assert_eq!(fw.active_count(), 0);
+    }
+
+    #[test]
+    fn test_unblock_mixed_not_found_and_real_error_returns_real_error() {
+        let mut fw = NetshFirewall::new();
+        let ip = ip4(203, 0, 113, 13);
+        fw.active.insert(ip);
+
+        let res = fw.unblock_with(ip, |args| {
+            let name = args.iter().find(|a| a.starts_with("name=")).unwrap();
+            if name.ends_with("_out") {
+                Err("netsh basarisiz: erisim reddedildi".to_string())
+            } else {
+                Err("No rules match the specified criteria.".to_string())
+            }
+        });
+
+        let err = res.expect_err("gercek hata donmeli");
+        assert!(err.contains("erisim reddedildi"));
+        assert!(!err.contains("No rules match"));
+        assert_eq!(fw.active_count(), 1);
+    }
+
+    #[test]
+    fn test_block_attempts_rollback_when_out_rule_fails() {
+        let mut fw = NetshFirewall::new();
+        let ip = ip4(203, 0, 113, 14);
+        let mut calls = Vec::new();
+
+        let res = fw.block_with(ip, "TEST", |args| {
+            let action = args[2].clone();
+            let name = args.iter().find(|a| a.starts_with("name=")).unwrap().clone();
+            calls.push((action.clone(), name.clone()));
+            if action == "add" && name.ends_with("_out") {
+                Err("out kural eklenemedi".to_string())
+            } else if action == "delete" {
+                Err("rollback silme hatasi".to_string())
+            } else {
+                Ok(())
+            }
+        });
+
+        assert_eq!(
+            calls,
+            vec![
+                ("add".to_string(), "name=IDS_BLOCK_203.0.113.14".to_string()),
+                ("add".to_string(), "name=IDS_BLOCK_203.0.113.14_out".to_string()),
+                ("delete".to_string(), "name=IDS_BLOCK_203.0.113.14".to_string()),
+            ]
+        );
+        assert_eq!(res.expect_err("out hatasi donmeli"), "out kural eklenemedi");
+        assert_eq!(fw.active_count(), 0);
     }
 }

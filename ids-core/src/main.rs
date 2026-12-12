@@ -153,6 +153,13 @@ fn main() {
 
             let cfg = config::IdsConfig::load_or_default(&cfg_path);
             logs::set_log_path(&cfg.log_path);
+            if requires_admin_privileges(opts.enforce, cfg.ips.dry_run) && !firewall::is_admin() {
+                logs::alert(
+                    "--enforce ve ips.dry_run = false icin yonetici yetkisi gerekiyor. \
+                     Terminali Yonetici olarak calistirin.",
+                );
+                process::exit(1);
+            }
             let mut engine = rules::RuleEngine::from_config(&cfg);
             let mut firewall = build_firewall(&cfg, opts.enforce);
 
@@ -193,6 +200,11 @@ fn main() {
         CliMode::Version => unreachable!("surum main basinda ele alinir"),
         CliMode::Help => print_help(),
     }
+}
+
+/// Gercek firewall engellemesi icin yonetici yetkisi gerekip gerekmedigini doner.
+fn requires_admin_privileges(enforce: bool, dry_run: bool) -> bool {
+    enforce && !dry_run
 }
 
 /// Firewall katmanini sec: gercek kural yalnizca --enforce + ips.dry_run=false.
@@ -937,4 +949,17 @@ fn build_test_ipv6_na(target_mac: [u8; 6]) -> Vec<u8> {
     pkt.extend_from_slice(&"ff02::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
     pkt.extend_from_slice(&na);
     pkt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_requires_admin_privileges() {
+        assert!(requires_admin_privileges(true, false));
+        assert!(!requires_admin_privileges(true, true));
+        assert!(!requires_admin_privileges(false, false));
+        assert!(!requires_admin_privileges(false, true));
+    }
 }
