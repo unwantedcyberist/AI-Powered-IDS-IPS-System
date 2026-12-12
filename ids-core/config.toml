@@ -26,7 +26,7 @@ whitelist = [
 enabled = true
 dry_run = true              # true: sadece loglar, gercek firewall kurali eklemez
 block_duration_secs = 600   # engel suresi (saniye)
-max_blocked_ips = 10000     # en fazla bu kadar IP takip edilir
+max_blocked_ips = 50     # en fazla bu kadar IP takip edilir
 # Sadece bu onem ve uzerindeki alarmlar engellenir: "alert" | "warn" | "info"
 # Varsayilan "alert": PORT_SCAN gibi WARN alarmlar engellenmez, sadece loglanir.
 min_block_severity = "alert"
@@ -34,7 +34,7 @@ min_block_severity = "alert"
 # Kendi makinenizin IP'leri, ag gecidi ve DNS sunuculari asla engellenmez.
 # local_ips = ["192.168.1.10"]
 gateway = "192.168.1.1"
-local_ips = ["192.168.1.4", "192.168.56.1"]
+local_ips = ["192.168.1.4", "192.168.56.1", "172.28.80.1"]
 dns_servers = ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"]
 
 [icmp_flood]
