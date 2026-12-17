@@ -32,9 +32,8 @@ max_blocked_ips = 50     # en fazla bu kadar IP takip edilir
 min_block_severity = "alert"
 
 # Kendi makinenizin IP'leri, ag gecidi ve DNS sunuculari asla engellenmez.
-# local_ips = ["192.168.1.10"]
 gateway = "192.168.1.1"
-local_ips = ["192.168.1.4", "192.168.56.1", "172.28.80.1"]
+local_ips = ["192.168.1.10"]
 dns_servers = ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"]
 
 [icmp_flood]
@@ -81,3 +80,33 @@ description = "IRC botnet C2 kanali"
 port = 8443
 description = "Supheli HTTPS alternatif"
 severity = "warn"
+
+# ── E-posta Bildirimi ──
+[notify]
+enabled = false
+smtp_host = "smtp.gmail.com"
+smtp_port = 587
+smtp_user = ""
+smtp_pass_env = "IDS_SMTP_PASS"
+from = ""
+to = ""
+min_severity = "alert"
+cooldown_secs = 120
+
+# ── AI Saldiri Yorumlayici ──
+[ai_analyst]
+enabled = true
+provider = "fallback"       # "fallback" | "ollama" | "openai"
+endpoint = "http://127.0.0.1:11434/api/generate"
+model = "llama3.2"
+api_key_env = "IDS_AI_API_KEY"
+timeout_secs = 8
+
+# ── Uzaktan IPS Aksiyon Sunucusu (Tailscale / LAN) ──
+[action_server]
+enabled = false
+listen_addr = "0.0.0.0:8080"
+public_url = "http://100.x.y.z:8080"   # Tailscale IP veya yerel LAN IP'si
+secret_env = "IDS_ACTION_SECRET"
+token_ttl_secs = 86400
+permanent_block_secs = 2592000

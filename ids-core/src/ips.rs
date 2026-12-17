@@ -193,6 +193,45 @@ impl IpsEngine {
         Some(record)
     }
 
+    /// Mail/uzaktan aksiyon uzerinden gelen engel veya sureli delay komutunu uygula.
+    pub fn apply_remote_block(
+        &mut self,
+        ip: IpAddr,
+        duration: Duration,
+        reason: &str,
+    ) -> Result<BlockRecord, String> {
+        if !self.enabled {
+            return Err("IPS motoru kapali.".to_string());
+        }
+        if self.is_protected(&ip) {
+            return Err(format!("{} korumali IP, engellenemez.", ip));
+        }
+
+        let now = Instant::now();
+        if let Some(existing) = self.blocked.get_mut(&ip) {
+            existing.expires_at = now + duration;
+            existing.reason = reason.to_string();
+            return Ok(existing.clone());
+        }
+
+        if self.blocked.len() >= self.max_blocked {
+            return Err(format!(
+                "Engel listesi dolu ({} kayit).",
+                self.max_blocked
+            ));
+        }
+
+        self.firewall.block(ip, reason)?;
+        let record = BlockRecord {
+            ip,
+            reason: reason.to_string(),
+            expires_at: now + duration,
+            dry_run: self.dry_run,
+        };
+        self.blocked.insert(ip, record.clone());
+        Ok(record)
+    }
+
     /// Suresi dolan engelleri kaldir; kaldirilan IP'leri dondur.
     /// Sniffer dongusunde periyodik olarak cagrilmalidir.
     pub fn tick(&mut self) -> Vec<IpAddr> {

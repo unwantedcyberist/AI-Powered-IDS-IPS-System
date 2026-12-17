@@ -121,6 +121,96 @@ pub struct DangerousPortConfig {
     pub severity: PortSeverity,
 }
 
+// ───────── E-posta Bildirim Yapılandırması ─────────
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotifyConfig {
+    pub enabled: bool,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_user: String,
+    /// SMTP sifresinin okunacagi ortam degiskeni adi.
+    pub smtp_pass_env: String,
+    pub from: String,
+    pub to: String,
+    /// En az bu seviyedeki alarmlarda mail atilir (varsayilan: alert).
+    pub min_severity: PortSeverity,
+    /// Ayni IP ve kural icin tekrar mail atmadan once beklenecek sure (sn).
+    pub cooldown_secs: u64,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            smtp_host: "smtp.gmail.com".to_string(),
+            smtp_port: 587,
+            smtp_user: String::new(),
+            smtp_pass_env: "IDS_SMTP_PASS".to_string(),
+            from: String::new(),
+            to: String::new(),
+            min_severity: PortSeverity::Alert,
+            cooldown_secs: 120,
+        }
+    }
+}
+
+// ───────── AI Saldırı Yorumlayıcı Yapılandırması ─────────
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiAnalystConfig {
+    pub enabled: bool,
+    /// "fallback" (yerel kural tabanli), "ollama" veya "openai"
+    pub provider: String,
+    pub endpoint: String,
+    pub model: String,
+    /// LLM API anahtarinin okunacagi ortam degiskeni adi (OpenAI/Gemini uyumlu).
+    pub api_key_env: String,
+    pub timeout_secs: u64,
+}
+
+impl Default for AiAnalystConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider: "fallback".to_string(),
+            endpoint: "http://127.0.0.1:11434/api/generate".to_string(),
+            model: "llama3.2".to_string(),
+            api_key_env: "IDS_AI_API_KEY".to_string(),
+            timeout_secs: 8,
+        }
+    }
+}
+
+// ───────── Uzaktan IPS Aksiyon Sunucusu Yapılandırması ─────────
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ActionServerConfig {
+    pub enabled: bool,
+    pub listen_addr: String,
+    /// Maildeki butonlarin yonlendirecegi adres (or. Tailscale IP: "http://100.x.y.z:8080")
+    pub public_url: String,
+    /// HMAC-SHA256 imza anahtarinin okunacagi ortam degiskeni adi.
+    pub secret_env: String,
+    /// Maildeki aksiyon linklerinin gecerlilik suresi (sn, varsayilan: 24 saat).
+    pub token_ttl_secs: u64,
+    /// "IP'yi Engelle" butonu icin engel suresi (sn, varsayilan: 30 gun).
+    pub permanent_block_secs: u64,
+}
+
+impl Default for ActionServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: "0.0.0.0:8080".to_string(),
+            public_url: "http://127.0.0.1:8080".to_string(),
+            secret_env: "IDS_ACTION_SECRET".to_string(),
+            token_ttl_secs: 86_400,
+            permanent_block_secs: 2_592_000,
+        }
+    }
+}
+
 // ───────── Ana IDS Yapılandırması ─────────
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -132,6 +222,9 @@ pub struct IdsConfig {
     pub whitelist: Vec<String>,
     pub dangerous_ports: Vec<DangerousPortConfig>,
     pub ips: IpsConfig,
+    pub notify: NotifyConfig,
+    pub ai_analyst: AiAnalystConfig,
+    pub action_server: ActionServerConfig,
     /// Log dosyasi yolu (varsayilan: "ids.log")
     pub log_path: String,
     /// Saniyede max alarm sayisi (0 = sinirsiz)
@@ -164,6 +257,9 @@ impl Default for IdsConfig {
                 })
                 .collect(),
             ips: IpsConfig::default(),
+            notify: NotifyConfig::default(),
+            ai_analyst: AiAnalystConfig::default(),
+            action_server: ActionServerConfig::default(),
             log_path: "ids.log".to_string(),
             alarm_rate_limit: 0,
         }
@@ -303,6 +399,47 @@ impl IdsConfig {
         if self.log_path.trim().is_empty() {
             self.log_path = "ids.log".to_string();
             warnings.push("log_path bos olamaz; varsayilan 'ids.log' kullanildi".to_string());
+        }
+
+        if self.notify.enabled {
+            if self.notify.smtp_host.trim().is_empty()
+                || self.notify.from.trim().is_empty()
+                || self.notify.to.trim().is_empty()
+            {
+                warnings.push(
+                    "notify: enabled=true ancak smtp_host, from veya to bos; mail gonderilemez"
+                        .to_string(),
+                );
+            }
+            if env::var(&self.notify.smtp_pass_env).unwrap_or_default().is_empty() {
+                warnings.push(format!(
+                    "notify: {} ortam degiskeni bos; SMTP kimlik dogrulamasi basarisiz olabilir",
+                    self.notify.smtp_pass_env
+                ));
+            }
+        }
+
+        if self.action_server.enabled {
+            if self.action_server.token_ttl_secs == 0 {
+                self.action_server.token_ttl_secs = 86_400;
+                warnings.push(
+                    "action_server: token_ttl_secs 0 olamaz; varsayilan 86400 kullanildi"
+                        .to_string(),
+                );
+            }
+            if self.action_server.permanent_block_secs == 0 {
+                self.action_server.permanent_block_secs = 2_592_000;
+                warnings.push(
+                    "action_server: permanent_block_secs 0 olamaz; varsayilan 2592000 kullanildi"
+                        .to_string(),
+                );
+            }
+            if env::var(&self.action_server.secret_env).unwrap_or_default().is_empty() {
+                warnings.push(format!(
+                    "action_server: {} ortam degiskeni tanimli degil; oturuma ozel gecici anahtar uretilecek",
+                    self.action_server.secret_env
+                ));
+            }
         }
 
         warnings

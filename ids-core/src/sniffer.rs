@@ -1,10 +1,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use pcap::{Capture, Device};
+use crate::action_server::RemoteAction;
 use crate::ips::IpsEngine;
 use crate::logs;
+use crate::notify::NotifyWorker;
 use crate::parser;
 use crate::rules::RuleEngine;
 
@@ -63,8 +65,10 @@ pub fn start_capture(
     engine: &mut RuleEngine,
     ips: &mut IpsEngine,
     filter: Option<&str>,
+    notify: &NotifyWorker,
+    action_rx: Option<&mpsc::Receiver<RemoteAction>>,
+    running: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let running = Arc::new(AtomicBool::new(true));
     let r = Arc::clone(&running);
 
     if let Err(e) = ctrlc::set_handler(move || {
@@ -106,6 +110,19 @@ pub fn start_capture(
     let mut last_tick = Instant::now();
 
     while running.load(Ordering::SeqCst) {
+        // Mail/uzaktan aksiyon uzerinden gelen komutlari uygula
+        if let Some(rx) = action_rx {
+            while let Ok(action) = rx.try_recv() {
+                match ips.apply_remote_block(action.ip, action.duration, &action.label) {
+                    Ok(rec) => logs::warn(&format!(
+                        "Uzaktan IPS aksiyonu uygulandi (dry-run={}): {}",
+                        rec.dry_run, rec
+                    )),
+                    Err(e) => logs::warn(&format!("Uzaktan IPS aksiyonu basarisiz: {}", e)),
+                }
+            }
+        }
+
         // Süresi dolan engelleri en fazla saniyede bir temizle
         if last_tick.elapsed() >= tick_interval {
             ips.tick();
@@ -137,6 +154,7 @@ pub fn start_capture(
                             // Alarm sonrasi kaynak IP'yi IPS'e bildir; yalnizca
                             // min_block_severity ve uzerindeki alarmlar engellenir.
                             ips.handle_alarm(&parsed, &rule_match.rule_name, rule_match.severity);
+                            notify.notify(&rule_match);
                         }
                     }
                     Err(_) => parse_error_count += 1,

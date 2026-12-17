@@ -1,14 +1,19 @@
+mod action_server;
+mod ai_analyst;
 mod cidr;
 mod config;
 mod firewall;
 mod ips;
 mod logs;
+mod notify;
 mod parser;
 mod rules;
 mod sniffer;
 
 use std::env;
 use std::process;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 /// IPv4 adresini `IpAddr` olarak kisa yoldan yaz (test paketleri icin).
 fn ip4(a: u8, b: u8, c: u8, d: u8) -> std::net::IpAddr {
@@ -182,9 +187,37 @@ fn main() {
                 ips.dry_run(),
                 ips.min_block_severity()
             ));
-            if let Err(err) =
-                sniffer::start_capture(device, &mut engine, &mut ips, opts.filter.as_deref())
-            {
+
+            let running = Arc::new(AtomicBool::new(true));
+            let action_secret = action_server::resolve_secret(&cfg.action_server.secret_env);
+            let notify_worker = notify::NotifyWorker::spawn(
+                cfg.notify.clone(),
+                cfg.ai_analyst.clone(),
+                cfg.action_server.clone(),
+                action_secret.clone(),
+            );
+            let action_rx = if cfg.action_server.enabled {
+                match action_server::start(&cfg.action_server, action_secret, Arc::clone(&running))
+                {
+                    Ok(rx) => Some(rx),
+                    Err(e) => {
+                        logs::warn(&e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Err(err) = sniffer::start_capture(
+                device,
+                &mut engine,
+                &mut ips,
+                opts.filter.as_deref(),
+                &notify_worker,
+                action_rx.as_ref(),
+                running,
+            ) {
                 logs::alert(&err);
                 process::exit(1);
             }

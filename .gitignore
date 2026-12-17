@@ -1,1 +1,4 @@
 *.log
+.env
+*.env
+!deploy/linux/ids-core.env
