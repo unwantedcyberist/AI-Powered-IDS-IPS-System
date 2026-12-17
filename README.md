@@ -51,6 +51,29 @@ cargo run -- -i 3 --enforce
 
 Gerçek kural yalnızca `--enforce` **ve** `ips.dry_run = false` iken yazılır.
 
+## Linux Servis (`systemd`) Kurulumu
+
+Linux üzerinde bilgisayar açılışında otomatik başlayan, `root` yerine `CAP_NET_RAW` ve `CAP_NET_ADMIN` yetkileriyle **dry-run / IDS modunda** çalışan arka plan servisi için [`deploy/linux/`](deploy/linux/) altındaki dosyalar kullanılabilir.
+
+Gerekli paketler (Debian/Ubuntu):
+
+```bash
+sudo apt-get update && sudo apt-get install -y libpcap-dev libcap2-bin
+```
+
+Kurulum (arayüz adını parametre olarak verin; mevcut arayüzleri görmek için `ids_core --list`):
+
+```bash
+cd ids-core && cargo build --release && cd ..
+sudo bash deploy/linux/install.sh eth0
+```
+
+Servis yolları ve yönetim:
+- **Yapılandırma:** `/etc/ids-core/config.toml` (`log_path = "/var/log/ids-core/ids.log"`)
+- **Arayüz parametresi:** `/etc/ids-core/ids-core.env` (`IDS_INTERFACE=eth0`)
+- **Loglar:** `/var/log/ids-core/ids.log` ve `journalctl -u ids-core -f`
+- **Servis kontrolü:** `sudo systemctl status ids-core` / `sudo systemctl restart ids-core`
+
 ## Yapılandırma (`ids-core/config.toml`)
 
 | Anahtar | Açıklama | Varsayılan |

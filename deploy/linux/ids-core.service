@@ -1,0 +1,41 @@
+[Unit]
+Description=IDS Core - Rust Ag Saldiri Tespit Sistemi (Dry-Run)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ids-core
+Group=ids-core
+
+# root yerine yalnizca ham paket yakalama yetkileri
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=true
+
+# Dosya sistemi izolasyonu (acik config ve log yollari)
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/ids-core
+LogsDirectory=ids-core
+ReadWritePaths=/var/log/ids-core
+WorkingDirectory=/var/log/ids-core
+
+# Arayuz adi parametre olarak /etc/ids-core/ids-core.env icinden alinir
+Environment=IDS_INTERFACE=eth0
+EnvironmentFile=-/etc/ids-core/ids-core.env
+
+# Dry-run / IDS modu (--enforce verilmez)
+ExecStart=/usr/local/bin/ids_core -i ${IDS_INTERFACE} -c /etc/ids-core/config.toml
+KillSignal=SIGINT
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=5
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ids-core
+
+[Install]
+WantedBy=multi-user.target
